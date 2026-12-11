@@ -1,0 +1,95 @@
+{
+  "expo": {
+    "name": "Suraksha",
+    "slug": "suraksha-safety",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "scheme": "suraksha",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.suraksha.safety",
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Suraksha uses your location to send your live position to your emergency contacts when you raise an SOS.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Suraksha shares your live location with your emergency contacts while an SOS alert is active.",
+        "NSCameraUsageDescription": "Suraksha uses the camera so you can attach photo evidence to a safety report.",
+        "NSPhotoLibraryUsageDescription": "Suraksha lets you attach photos from your library as evidence in a safety report.",
+        "NSContactsUsageDescription": "Suraksha can import trusted contacts from your address book (only with your permission).",
+        "NSMicrophoneUsageDescription": "Suraksha may use the microphone for optional voice safety features when you enable them."
+      }
+    },
+    "android": {
+      "package": "com.suraksha.safety",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#4F46E5",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "SEND_SMS",
+        "CALL_PHONE",
+        "VIBRATE",
+        "CAMERA",
+        "READ_CONTACTS",
+        "READ_MEDIA_IMAGES",
+        "POST_NOTIFICATIONS"
+      ],
+      "blockedPermissions": []
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro"
+    },
+    "plugins": [
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "resizeMode": "contain",
+          "backgroundColor": "#4F46E5"
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Allow Suraksha to share your live location while an SOS alert is active.",
+          "locationWhenInUsePermission": "Allow Suraksha to use your location to show nearby help and to raise an SOS.",
+          "isAndroidBackgroundLocationEnabled": true,
+          "isIosBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Suraksha to attach photos as evidence to a safety report.",
+          "cameraPermission": "Allow Suraksha to take photos as evidence for a safety report."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#4F46E5"
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      "expo-font",
+      "expo-status-bar"
+    ],
+    "extra": {
+      "apiUrl": "http://10.125.63.179:8000"
+    }
+  }
+}
