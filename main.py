@@ -1,6 +1,6 @@
 """
 Women / Personal Safety App - FastAPI backend
-Run:  uvicorn main:app --reload
+Run:  uvicorn main:app --host 0.0.0.0 --port 8000
 Docs: http://localhost:8000/docs
 """
 import hashlib
@@ -32,6 +32,11 @@ from supabase import create_client
 
 load_dotenv(override=True)
 
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+JWT_SECRET = os.getenv("JWT_SECRET", "").strip()
+
 # --------------------------------------------------------------------------
 # Offline mode: use a local JSON database when no real Supabase credentials
 # are configured.  Set LOCAL_DB=1 explicitly, or leave the .env.example
@@ -39,16 +44,24 @@ load_dotenv(override=True)
 # --------------------------------------------------------------------------
 LOCAL_MODE = (
     os.getenv("LOCAL_DB", "").strip().lower() in ("1", "true", "yes")
-    or "xxxx" in os.getenv("SUPABASE_URL", "")
-    or os.getenv("SUPABASE_KEY", "").strip().lower().startswith(("your-", "your_service", "replace"))
+    or not SUPABASE_URL
+    or not SUPABASE_KEY
+    or "xxxx" in SUPABASE_URL.lower()
+    or SUPABASE_KEY.lower().startswith(("your-", "your_service", "replace"))
 )
+
+if APP_ENV in ("prod", "production"):
+    if LOCAL_MODE:
+        raise RuntimeError(
+            "Production requires valid SUPABASE_URL and SUPABASE_KEY; "
+            "refusing to start with the local JSON database."
+        )
+    if len(JWT_SECRET) < 32 or JWT_SECRET.lower().startswith(("change-", "your-")):
+        raise RuntimeError("Production requires a strong JWT_SECRET of at least 32 characters.")
 
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
-SUPABASE_URL = os.environ["SUPABASE_URL"]
-SUPABASE_KEY = os.environ["SUPABASE_KEY"]
-JWT_SECRET = os.environ["JWT_SECRET"]
 JWT_DAYS = int(os.getenv("JWT_DAYS", "30"))
 BASE_URL = os.getenv("BASE_URL", "http://localhost:8000").rstrip("/")
 APP_URL = os.getenv("APP_URL", BASE_URL).rstrip("/")  # frontend/deep-link base
@@ -1343,24 +1356,46 @@ def nearby(place_type: str = Query("police", alias="type"),
 # AI risk prediction
 # --------------------------------------------------------------------------
 MODEL = None
-try:
-    import joblib
-    _p = os.path.join(os.path.dirname(__file__), "risk_model.pkl")
-    if os.path.exists(_p):
-        MODEL = joblib.load(_p)
-        print("Risk model loaded")
-    else:
-        print("risk_model.pkl not found - using rule-based fallback (run train_model.py)")
-except Exception as e:  # noqa: BLE001
-    print("Could not load model:", e)
+_MODEL_TRIED = False
+_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "risk_model.pkl")
+
+
+def _get_model():
+    """Loads risk_model.pkl lazily on first use.
+
+    Importing joblib/sklearn at module load adds several seconds to start-up
+    before uvicorn accepts any connection, which makes early requests (e.g.
+    sign-in right after the server starts) time out on the client. Loading on
+    first /risk/predict keeps start-up - and therefore login - fast.
+    """
+    global MODEL, _MODEL_TRIED
+    if _MODEL_TRIED:
+        return MODEL
+    _MODEL_TRIED = True
+    try:
+        import joblib
+        if os.path.exists(_MODEL_PATH):
+            MODEL = joblib.load(_MODEL_PATH)
+            print("Risk model loaded")
+        else:
+            print("risk_model.pkl not found - using rule-based fallback (run train_model.py)")
+    except Exception as e:  # noqa: BLE001
+        print("Could not load model:", e)
+    return MODEL
+
+
+def _model_available() -> bool:
+    """True if a model is loaded or a model file exists (without loading it)."""
+    return MODEL is not None or os.path.exists(_MODEL_PATH)
 
 RISK_LABELS = ["Low", "Medium", "High"]
 
 
 def risk_level(hour: int, day: int, lat: float, lng: float,
                crowd: int = 1, light: int = 1) -> int:
-    if MODEL is not None:
-        return int(MODEL.predict([[hour, day, lat, lng, crowd, light]])[0])
+    model = _get_model()
+    if model is not None:
+        return int(model.predict([[hour, day, lat, lng, crowd, light]])[0])
     score = 0
     if hour >= 22 or hour < 5:
         score += 2
@@ -1389,7 +1424,7 @@ def predict_risk(d: RiskIn):
     day = d.day if d.day is not None else now.weekday()
     r = risk_level(hour, day, d.lat, d.lng, d.crowd, d.light)
     return {"risk": RISK_LABELS[r], "level": r, "hour": hour, "day": day,
-            "model": "random_forest" if MODEL is not None else "rule_based"}
+            "model": "random_forest" if _get_model() is not None else "rule_based"}
 
 
 class CheckinIn(BaseModel):
@@ -1751,9 +1786,10 @@ if LOCAL_MODE:
         return FileResponse(target)
 
 
+@app.get("/health", tags=["Health"])
 @app.get("/", tags=["Health"])
 def health():
     return {"status": "ok", "service": "safety-app-api",
             "database": "local" if LOCAL_MODE else "supabase",
             "sms": bool(TWILIO_SID), "push": fcm_init(),
-            "risk_model": MODEL is not None, "google_maps": bool(GOOGLE_KEY)}
+            "risk_model": _model_available(), "google_maps": bool(GOOGLE_KEY)}

@@ -49,11 +49,10 @@ export function AuthProvider({ children }) {
   // A 401 from any request means the session is gone.
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      setToken(null);
-      setUser(null);
+      void signOut();
     });
     return () => setUnauthorizedHandler(null);
-  }, []);
+  }, [signOut]);
 
   const persist = useCallback(async (newToken, profile) => {
     await setAuthToken(newToken);

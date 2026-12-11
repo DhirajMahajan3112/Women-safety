@@ -89,7 +89,7 @@
       "expo-status-bar"
     ],
     "extra": {
-      "apiUrl": "http://10.125.63.179:8000"
+      "apiUrl": "http://localhost:8000"
     }
   }
 }

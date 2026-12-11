@@ -15,16 +15,43 @@ import Button from "../../components/Button";
 import Input from "../../components/Input";
 import { useAuth } from "../../context/AuthContext";
 import { useToast } from "../../context/ToastContext";
+import { getBaseUrl, resetBaseUrl, saveBaseUrl } from "../../config/server";
 import { colors, shadows, spacing, typography } from "../../theme";
 
 export default function SignInScreen({ navigation }) {
   const { width } = useWindowDimensions();
   const { signIn } = useAuth();
   const toast = useToast();
+  const [serverUrl, setServerUrl] = useState(getBaseUrl());
+  const [serverDraft, setServerDraft] = useState(getBaseUrl());
+  const [editingServer, setEditingServer] = useState(false);
   const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  const saveServer = async () => {
+    try {
+      const url = await saveBaseUrl(serverDraft);
+      setServerUrl(url);
+      setEditingServer(false);
+      setError("");
+    } catch (e) {
+      setError(e.message || "Enter a valid server address.");
+    }
+  };
+
+  const restoreDefaultServer = async () => {
+    try {
+      const url = await resetBaseUrl();
+      setServerUrl(url);
+      setServerDraft(url);
+      setEditingServer(false);
+      setError("");
+    } catch (e) {
+      setError(e.message || "Could not reset the server address.");
+    }
+  };
 
   const submit = async () => {
     if (!phone.trim() || !password) {
@@ -105,6 +132,46 @@ export default function SignInScreen({ navigation }) {
                   Forgot password?
                 </Text>
 
+                <View style={s.serverSection}>
+                  <View style={s.serverRow}>
+                    <View style={s.serverInfo}>
+                      <Text style={s.serverLabel}>Backend server</Text>
+                      <Text style={s.serverValue} numberOfLines={1}>{serverUrl}</Text>
+                    </View>
+                    <Text
+                      style={s.serverAction}
+                      onPress={() => {
+                        setServerDraft(serverUrl);
+                        setEditingServer((editing) => !editing);
+                      }}
+                      accessibilityRole="button"
+                    >
+                      {editingServer ? "Cancel" : "Change"}
+                    </Text>
+                  </View>
+                  {editingServer ? (
+                    <>
+                      <Input
+                        label="Server URL"
+                        value={serverDraft}
+                        onChangeText={setServerDraft}
+                        placeholder="http://10.0.0.5:8000"
+                        autoCapitalize="none"
+                        keyboardType="url"
+                      />
+                      <View style={s.serverButtons}>
+                        <Button label="Save server" onPress={saveServer} size="sm" />
+                        <Button
+                          label="Reset default"
+                          onPress={restoreDefaultServer}
+                          size="sm"
+                          variant="secondary"
+                        />
+                      </View>
+                    </>
+                  ) : null}
+                </View>
+
                 <View style={s.row}>
                   <Text style={s.rowText}>New to Suraksha?</Text>
                   <Text style={s.link} onPress={() => navigation.navigate("SignUp")} accessibilityRole="link">
@@ -163,6 +230,13 @@ const s = StyleSheet.create({
   rowText: { color: colors.textMuted, fontSize: typography.size.base },
   link: { color: colors.primary, fontSize: typography.size.base, fontWeight: typography.weight.bold },
   forgot: { color: colors.primary, fontSize: typography.size.sm, fontWeight: typography.weight.semiBold, textAlign: "center", marginTop: spacing.md },
+  serverSection: { marginTop: spacing.lg, paddingTop: spacing.md, borderTopWidth: 1, borderTopColor: colors.border },
+  serverRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm },
+  serverInfo: { flex: 1 },
+  serverLabel: { color: colors.textMuted, fontSize: typography.size.xs, fontWeight: typography.weight.semiBold },
+  serverValue: { color: colors.textSubtle, fontSize: typography.size.xs, marginTop: 2 },
+  serverAction: { color: colors.primary, fontSize: typography.size.sm, fontWeight: typography.weight.bold, padding: spacing.xs },
+  serverButtons: { flexDirection: "row", gap: spacing.sm },
   divider: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginVertical: spacing.md },
   divLine: { flex: 1, height: 1, backgroundColor: colors.border },
   divText: { color: colors.textSubtle, fontSize: typography.size.xs, fontWeight: typography.weight.semiBold, textTransform: "uppercase", letterSpacing: 0.6 },

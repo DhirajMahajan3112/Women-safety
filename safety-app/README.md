@@ -16,15 +16,22 @@ npm install
 npm start          # then press "a" for Android or "i" for iOS
 ```
 
-Physical device? Set the server address once from the app:
-**Profile > Backend server > Change** -> `http://<your-computer-LAN-IP>:8000`.
-Never use `localhost` from a phone - the phone cannot reach your computer that way.
+In Expo development, the app detects the computer running Metro and uses its
+LAN address for the backend automatically. For a different backend, set the
+address from **Profile > Backend server > Change** -> `http://<server-LAN-IP>:8000`.
+Use **Reset** there to restore the detected/default address. Never use
+`localhost` from a physical phone - the phone cannot reach your computer that way.
 
 Prefer a build-time default? Create `safety-app/.env`:
 
 ```bash
 EXPO_PUBLIC_API_URL=http://192.168.1.7:8000
 ```
+
+For a deployed app, set this to the shared backend's HTTPS URL (for example
+`https://yourapp.onrender.com`) before building. All devices must use the same
+backend URL; the backend then reads and writes users in the shared Supabase
+database. Do not put Supabase credentials in this file.
 
 `app.json` also has a fallback (`expo.extra.apiUrl`) which `app.config.js` keeps
 in sync, so you can change the default in one place.

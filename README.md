@@ -38,6 +38,27 @@ copy .env.example .env           # then fill in the values
 4. (Optional) `python train_model.py` to rebuild `risk_model.pkl`.
    Without it a rule-based fallback is used.
 
+For development, leaving the Supabase placeholders in `.env` keeps data in
+`.local_db.json` on this computer. To share accounts across devices, connect
+the backend to your Supabase project and deploy one shared API:
+
+1. Run `schema.sql` in the Supabase SQL Editor.
+2. Set `SUPABASE_URL`, the server-only `SUPABASE_KEY` service-role key, and a
+   strong `JWT_SECRET` in the backend environment. Never put the service-role
+   key in the mobile app or commit it.
+3. Set `APP_ENV=production` when deploying. The backend refuses to start in
+   production if it would otherwise fall back to the local JSON database.
+4. Deploy the API (the Render steps below are configured for this repository)
+   and set the mobile app's `EXPO_PUBLIC_API_URL` to that HTTPS API URL.
+5. New registrations will be stored in the shared Supabase `users` table and
+   can sign in from any device pointed at that API. Existing local accounts
+   are not copied automatically; see the migration command below.
+
+To preview local account candidates, run `python tools/migrate_local_users_to_supabase.py`.
+After configuring the backend `.env`, add `--apply` to select and copy chosen
+account rows (including their existing password hashes) to Supabase. The script
+does not migrate contacts, alerts, or media.
+
 ### 1.2 Mobile app
 
 ```bash
@@ -55,11 +76,11 @@ The app talks to the backend over the network. Point it at your machine from
 ## 2. Run
 
 ```bash
-uvicorn main:app --reload
+uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
 - API docs: <http://localhost:8000/docs>
-- Health check: <http://localhost:8000/>
+- Health check: <http://localhost:8000/health> (also available at <http://localhost:8000/>)
 
 To test from a real phone on the same Wi-Fi, run `ngrok http 8000` and use the
 ngrok URL as the server address in the app.
@@ -175,10 +196,14 @@ Checks that the API answers with exactly the field names the mobile app reads
 2. Render -> New -> Web Service -> connect repo.
 3. Build command: `pip install -r requirements.txt`
 4. Start command: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-5. Environment: add every variable from `.env.example`, plus `PYTHON_VERSION=3.11.9`.
-   Set `BASE_URL` to your Render URL (e.g. `https://yourapp.onrender.com`).
-   Add `DATABASE_URL` too and the database schema is applied automatically.
+5. Environment: set `APP_ENV=production`, `SUPABASE_URL`, the server-only
+   service-role `SUPABASE_KEY`, a unique `JWT_SECRET` (at least 32 characters),
+   `BASE_URL` to your Render URL (e.g. `https://yourapp.onrender.com`), and
+   `PYTHON_VERSION=3.11.9`. Run `schema.sql` in the Supabase SQL Editor, or set
+   `DATABASE_URL` to let the backend apply it at startup.
 6. Commit `risk_model.pkl` after training so it deploys with the code.
+7. Set `EXPO_PUBLIC_API_URL` to your Render HTTPS URL when building the mobile
+   app; this value is public and must never contain a Supabase key.
 
 Free Render instances sleep after inactivity; open `/` once before your demo to
 wake it up.

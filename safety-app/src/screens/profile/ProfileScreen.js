@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Alert, Pressable, StyleSheet, Text, View } from "react-native";
+import { Alert, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Constants from "expo-constants";
 import Screen from "../../components/Screen";
@@ -67,11 +67,17 @@ export default function ProfileScreen({ navigation }) {
     }
   };
 
-  const confirmSignOut = () =>
-    Alert.alert("Sign out", "You will need to sign in again to raise an SOS.", [
+  const confirmSignOut = () => {
+    const message = "You will need to sign in again to raise an SOS.";
+    if (Platform.OS === "web") {
+      if (globalThis.confirm(`Sign out? ${message}`)) void signOut();
+      return;
+    }
+    Alert.alert("Sign out", message, [
       { text: "Cancel", style: "cancel" },
       { text: "Sign out", style: "destructive", onPress: signOut },
     ]);
+  };
 
   return (
     <Screen>

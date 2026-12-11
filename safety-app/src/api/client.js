@@ -17,8 +17,14 @@ export class ApiError extends Error {
   }
 }
 
-const DEFAULT_TIMEOUT = 20000;
+const DEFAULT_TIMEOUT = 30000;
+// Idempotent requests worth one retry after a timeout/network blip (e.g. a
+// cold-starting or briefly-unreachable backend). Uploads, register and other
+// non-idempotent POSTs are never retried automatically.
+const RETRYABLE_AUTH_PATHS = ["/auth/login"];
 let onUnauthorized = null;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Registered by the auth provider so an expired token logs the user out. */
 export function setUnauthorizedHandler(handler) {
@@ -49,9 +55,8 @@ function buildErrorMessage(status, data) {
 }
 
 async function request(method, path, { body, headers, timeout, raw, form } = {}) {
-  const url = `${getBaseUrl()}${path}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout || DEFAULT_TIMEOUT);
+  const baseUrl = getBaseUrl();
+  const url = `${baseUrl}${path}`;
 
   const finalHeaders = {
     "Content-Type": "application/json",
@@ -70,25 +75,40 @@ async function request(method, path, { body, headers, timeout, raw, form } = {})
   }
   if (token) finalHeaders.Authorization = `Bearer ${token}`;
 
+  const retryable =
+    !form && (method === "GET" || RETRYABLE_AUTH_PATHS.some((p) => path.startsWith(p)));
+  const maxAttempts = retryable ? 2 : 1;
+
   let res;
-  try {
-    res = await fetch(url, {
-      method,
-      headers: finalHeaders,
-      body: form ? body : body ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
-    });
-  } catch (e) {
-    clearTimeout(timer);
-    const offline = e && e.name === "AbortError";
-    throw new ApiError(
-      offline
-        ? "The server took too long to respond. Check your connection and try again."
-        : "Cannot reach the server. Check the server address in Profile > Server.",
-      0
-    );
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    // Start the clock only when the fetch actually begins (not while the
+    // token is being read), and give each attempt its own controller.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout || DEFAULT_TIMEOUT);
+    try {
+      res = await fetch(url, {
+        method,
+        headers: finalHeaders,
+        body: form ? body : body ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      break;
+    } catch (e) {
+      clearTimeout(timer);
+      if (attempt < maxAttempts) {
+        await sleep(750 * attempt);
+        continue;
+      }
+      const timedOut = e && e.name === "AbortError";
+      throw new ApiError(
+        timedOut
+          ? `The server took too long to respond. Check that the backend is running at ${baseUrl} (uvicorn main:app --host 0.0.0.0 --port 8000) and that Profile > Server points to this PC's current IP.`
+          : `Cannot reach the server at ${baseUrl}. Check that the backend is running and that Profile > Server points to this PC's current IP.`,
+        0
+      );
+    }
   }
-  clearTimeout(timer);
 
   if (res.status === 401 && onUnauthorized) {
     onUnauthorized();
