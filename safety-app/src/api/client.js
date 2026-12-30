@@ -22,6 +22,18 @@ const DEFAULT_TIMEOUT = 30000;
 // cold-starting or briefly-unreachable backend). Uploads, register and other
 // non-idempotent POSTs are never retried automatically.
 const RETRYABLE_AUTH_PATHS = ["/auth/login"];
+// A 401 from these endpoints means bad credentials / bad code / wrong current
+// password — NEVER an expired session. Never sign the user out for them.
+const PUBLIC_OR_CREDENTIAL_PATHS = [
+  "/auth/login",
+  "/auth/register",
+  "/auth/google",
+  "/auth/otp/",
+  "/auth/forgot-password",
+  "/auth/reset-password",
+  "/auth/verify-email",
+  "/auth/change-password",
+];
 let onUnauthorized = null;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -110,7 +122,8 @@ async function request(method, path, { body, headers, timeout, raw, form } = {})
     }
   }
 
-  if (res.status === 401 && onUnauthorized) {
+  const isCredentialEndpoint = PUBLIC_OR_CREDENTIAL_PATHS.some((p) => path.startsWith(p));
+  if (res.status === 401 && token && !isCredentialEndpoint && onUnauthorized) {
     onUnauthorized();
   }
 

@@ -1,35 +1,54 @@
 import React from "react";
-import { Pressable, StyleSheet, View } from "react-native";
-import { colors, radii, shadows, spacing } from "../theme";
+import { Pressable, View } from "react-native";
+import { LinearGradient } from "expo-linear-gradient";
+import { colors, radii, shadows, spacing, createThemedStyles } from "../theme";
 
-/** Elevated surface used for grouped content. */
+/**
+ * Glass surface used for grouped content.
+ * variant: surface (glass) | flat | danger | success
+ */
 export default function Card({
   children,
   onPress,
   style,
   padded = true,
-  variant = "surface", // surface | flat | danger | success
+  variant = "surface",
+  glow = false,
 }) {
-  const bg =
-    variant === "danger"
-      ? colors.dangerSoft
-      : variant === "success"
-      ? colors.successSoft
-      : variant === "flat"
-      ? colors.surfaceAlt
-      : colors.surface;
+  const isTinted = variant === "danger" || variant === "success";
 
-  // A plain View cannot take a function style, so only Pressable gets the
-  // pressed-state callback.
   const baseStyle = [
     s.card,
-    { backgroundColor: bg, borderColor: colors.border }, // theme-aware
+    variant === "danger"
+      ? { backgroundColor: colors.dangerSoft, borderColor: colors.dangerBorder }
+      : variant === "success"
+      ? { backgroundColor: colors.successSoft, borderColor: colors.successBorder }
+      : variant === "flat"
+      ? { backgroundColor: colors.surfaceAlt, borderColor: colors.border }
+      : { backgroundColor: colors.glass, borderColor: colors.glassBorder },
     variant !== "flat" && shadows.card,
+    glow && (variant === "danger" ? shadows.sos : variant === "success" ? shadows.primary : shadows.card),
     padded && s.padded,
   ];
 
+  const inner = (
+    <>
+      {!isTinted && variant !== "flat" ? (
+        <LinearGradient
+          pointerEvents="none"
+          colors={["rgba(255,255,255,0.075)", "rgba(255,255,255,0.02)", "rgba(255,255,255,0)"]}
+          locations={[0, 0.5, 1]}
+          start={{ x: 0.5, y: 0 }}
+          end={{ x: 0.5, y: 1 }}
+          style={s.sheen}
+        />
+      ) : null}
+      {children}
+    </>
+  );
+
   if (!onPress) {
-    return <View style={[baseStyle, style]}>{children}</View>;
+    return <View style={[baseStyle, style]}>{inner}</View>;
   }
 
   return (
@@ -37,20 +56,27 @@ export default function Card({
       onPress={onPress}
       style={({ pressed }) => [
         baseStyle,
-        pressed ? { opacity: 0.85, transform: [{ scale: 0.995 }] } : null,
+        pressed ? { opacity: 0.92, transform: [{ scale: 0.992 }] } : null,
         style,
       ]}
     >
-      {children}
+      {inner}
     </Pressable>
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles(() => ({
   card: {
     borderRadius: radii.xl,
     borderWidth: 1,
     overflow: "hidden",
   },
   padded: { padding: spacing.lg },
-});
+  sheen: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    height: "58%",
+  },
+}));

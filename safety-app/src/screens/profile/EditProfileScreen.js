@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { StyleSheet, Text } from "react-native";
+import { Text } from "react-native";
 import Screen from "../../components/Screen";
 import Card from "../../components/Card";
 import Button from "../../components/Button";
@@ -10,7 +10,7 @@ import { useAuth } from "../../context/AuthContext";
 import { useToast } from "../../context/ToastContext";
 import { authApi } from "../../api/endpoints";
 import { isValidEmail } from "../../utils/validation";
-import { colors, spacing, typography } from "../../theme";
+import { spacing, typography, createThemedStyles } from "../../theme";
 
 export default function EditProfileScreen({ navigation }) {
   const { user, updateProfile } = useAuth();
@@ -89,10 +89,10 @@ export default function EditProfileScreen({ navigation }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   phone: { color: colors.textMuted, fontSize: typography.size.sm, marginBottom: spacing.sm },
   verify: { marginBottom: spacing.sm, alignSelf: "flex-start" },
   hint: { color: colors.textSubtle, fontSize: typography.size.xs, marginBottom: spacing.md, lineHeight: 16 },
   error: { color: colors.danger, fontSize: typography.size.sm, fontWeight: typography.weight.semiBold, marginBottom: spacing.md },
   save: { marginTop: spacing.xs },
-});
+}));

@@ -12,6 +12,7 @@ import SettingsScreen from "../screens/settings/SettingsScreen";
 import FakeCallScreen from "../screens/safety/FakeCallScreen";
 import AdminScreen from "../screens/admin/AdminScreen";
 import GlobalSafetyListener from "../components/GlobalSafetyListener";
+import VoiceActivationListener from "../components/VoiceActivationListener";
 import { colors } from "../theme";
 
 const Stack = createNativeStackNavigator();
@@ -20,6 +21,7 @@ export default function AppNavigator() {
   return (
     <>
       <GlobalSafetyListener />
+      <VoiceActivationListener />
       <Stack.Navigator
       screenOptions={{
         headerShown: false,

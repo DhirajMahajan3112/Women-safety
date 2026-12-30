@@ -19,3 +19,5 @@ tzdata
 fastapi-offline>=1.7
 # Used by tools/setup_db.py to apply schema.sql straight to Postgres.
 psycopg2-binary>=2.9
+
+faster-whisper>=1.0.0

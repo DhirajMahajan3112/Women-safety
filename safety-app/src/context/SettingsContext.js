@@ -8,12 +8,15 @@ import { setThemeMode } from "../theme";
 
 const KEY = "@suraksha/settings";
 const DEFAULTS = {
-  themeMode: "light", // light | dark | system (system treated as light for now)
+  themeMode: "dark", // dark | light
   language: "en",
   notificationsEnabled: true,
   sosAlertsEnabled: true,
   shareLocationWithContacts: true,
   privacyMode: false,
+  voiceActivationEnabled: false,
+  voiceWakePhrase: "help suraksha",
+  voiceSensitivity: 0.6, // 0.35 low | 0.6 medium | 0.8 high
 };
 
 const SettingsContext = createContext(null);
@@ -29,7 +32,9 @@ export function SettingsProvider({ children }) {
         if (raw) {
           const parsed = JSON.parse(raw);
           setSettings((s) => ({ ...s, ...parsed }));
-          setThemeMode(parsed.themeMode === "dark" ? "dark" : "light");
+          setThemeMode(parsed.themeMode === "light" ? "light" : "dark");
+        } else {
+          setThemeMode("dark");
         }
       } catch (e) {
         /* ignore */
@@ -42,7 +47,7 @@ export function SettingsProvider({ children }) {
   const updateSettings = useCallback(async (patch) => {
     setSettings((prev) => {
       const next = { ...prev, ...patch };
-      if (patch.themeMode) setThemeMode(patch.themeMode === "dark" ? "dark" : "light");
+      if (patch.themeMode) setThemeMode(patch.themeMode === "light" ? "light" : "dark");
       AsyncStorage.setItem(KEY, JSON.stringify(next)).catch(() => {});
       return next;
     });

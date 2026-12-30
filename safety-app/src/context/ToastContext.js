@@ -1,18 +1,22 @@
 /**
- * Lightweight toast used for confirmations and errors.
+ * Lightweight floating toast used for confirmations and errors.
  */
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, StyleSheet, Text, View } from "react-native";
-import { colors, radii, shadows, spacing, typography } from "../theme";
+import { LinearGradient } from "expo-linear-gradient";
+import { Ionicons } from "@expo/vector-icons";
+import { colors, fonts, gradients, radii, shadows, spacing, typography, createThemedStyles } from "../theme";
 
 const ToastContext = createContext(null);
 
-const TONES = {
-  success: { bg: colors.success, icon: "✓" },
-  error: { bg: colors.danger, icon: "!" },
-  info: { bg: colors.text, icon: "i" },
-  warning: { bg: colors.warningDark, icon: "!" },
-};
+function getTones() {
+  return {
+    success: { gradient: gradients.success, icon: "checkmark-circle" },
+    error: { gradient: gradients.danger, icon: "alert-circle" },
+    info: { gradient: gradients.primary, icon: "information-circle" },
+    warning: { gradient: gradients.warning, icon: "warning" },
+  };
+}
 
 export function ToastProvider({ children }) {
   const [toast, setToast] = useState(null);
@@ -42,7 +46,7 @@ export function ToastProvider({ children }) {
 
   const value = useMemo(() => ({ show, hide }), [show, hide]);
 
-  const tone = TONES[toast?.tone] || TONES.info;
+  const tone = getTones()[toast?.tone] || getTones().info;
 
   return (
     <ToastContext.Provider value={value}>
@@ -55,15 +59,22 @@ export function ToastProvider({ children }) {
             {
               opacity: anim,
               transform: [
-                { translateY: anim.interpolate({ inputRange: [0, 1], outputRange: [-24, 0] }) },
+                { translateY: anim.interpolate({ inputRange: [0, 1], outputRange: [-28, 0] }) },
+                { scale: anim.interpolate({ inputRange: [0, 1], outputRange: [0.95, 1] }) },
               ],
             },
           ]}
         >
-          <View style={[s.toast, { backgroundColor: tone.bg }]}>
-            <View style={s.dot}>
-              <Text style={s.dotText}>{tone.icon}</Text>
-            </View>
+          <View style={s.toast}>
+            <LinearGradient
+              colors={["rgba(255,255,255,0.10)", "rgba(255,255,255,0)"]}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 1 }}
+              style={StyleSheet.absoluteFill}
+            />
+            <LinearGradient colors={tone.gradient} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={s.badge}>
+              <Ionicons name={tone.icon} size={16} color={colors.white} />
+            </LinearGradient>
             <Text style={s.text}>{toast.message}</Text>
           </View>
         </Animated.View>
@@ -78,7 +89,7 @@ export function useToast() {
   return ctx;
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   wrap: {
     position: "absolute",
     top: 0,
@@ -86,33 +97,39 @@ const s = StyleSheet.create({
     right: 0,
     alignItems: "center",
     paddingTop: 54,
+    paddingHorizontal: spacing.base,
     zIndex: 999,
   },
   toast: {
     flexDirection: "row",
     alignItems: "center",
-    maxWidth: "92%",
+    maxWidth: 460,
+    width: "100%",
     paddingVertical: spacing.md,
     paddingHorizontal: spacing.base,
     borderRadius: radii.lg,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.glassBorder,
+    overflow: "hidden",
     ...shadows.raised,
   },
-  dot: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    marginRight: spacing.sm,
-    backgroundColor: "rgba(255,255,255,0.22)",
+  badge: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    marginRight: spacing.sm + 2,
     alignItems: "center",
     justifyContent: "center",
   },
-  dotText: { color: colors.white, fontWeight: typography.weight.bold, fontSize: typography.size.sm },
   text: {
-    color: colors.white,
-    fontSize: typography.size.base,
+    color: colors.text,
+    fontSize: typography.size.sm + 0.5,
     fontWeight: typography.weight.semiBold,
+    fontFamily: fonts.bodySemiBold,
     flexShrink: 1,
+    lineHeight: 19,
   },
-});
+}));
 
 export default ToastContext;

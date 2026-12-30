@@ -8,6 +8,18 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
 
 const STORAGE_KEY = "@suraksha/server_url";
+// Older hosted deployment that cannot send OTP, reset codes, SOS SMS or run
+// /voice/transcribe. In Expo dev it must never override the local backend.
+const OUTDATED_HOSTED_URLS = ["https://women-safety-ncfz.onrender.com"];
+
+function isOutdatedHostedUrl(url) {
+  const host = urlHost(url);
+  if (!host) return false;
+  return OUTDATED_HOSTED_URLS.some((outdated) => {
+    const oh = urlHost(outdated);
+    return host === oh || host === `www.${oh}`;
+  }) || host.endsWith(".onrender.com");
+}
 
 /** Normalises user input: trims, strips trailing slashes, adds http:// when missing. */
 export function normaliseBaseUrl(raw) {
@@ -79,11 +91,36 @@ function devServerHost() {
  *   4. http://localhost:8000 (iOS simulator / web on the same machine)
  * A deployed https:// EXPO_PUBLIC_API_URL is always honoured as-is.
  */
+function webHostname() {
+  try {
+    const loc = globalThis.location;
+    return loc && loc.hostname ? String(loc.hostname).toLowerCase() : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function isLocalHostName(host) {
+  return host === "localhost" || host === "127.0.0.1";
+}
+
 function resolveDefaultBaseUrl() {
   const envUrl = normaliseBaseUrl(process.env.EXPO_PUBLIC_API_URL || "");
   const devHost = devServerHost();
   const devUrl = devHost ? `http://${devHost}:8000` : "";
   const extraUrl = normaliseBaseUrl(Constants.expoConfig?.extra?.apiUrl || "");
+
+  // On web served from localhost (Metro web dev), a stale private LAN env URL
+  // from another machine/IP should not point fetch() at a dead address.
+  if (isPrivateHttpUrl(envUrl)) {
+    const webHost = webHostname();
+    if (devHost && !isLocalHostName(webHost) && urlHost(envUrl) !== devHost) {
+      return devUrl;
+    }
+    if (webHost && isLocalHostName(webHost) && !isLocalHostName(urlHost(envUrl))) {
+      return "http://localhost:8000";
+    }
+  }
 
   if (envUrl && !(devUrl && isPrivateHttpUrl(envUrl) && urlHost(envUrl) !== devHost)) {
     return envUrl;
@@ -102,7 +139,29 @@ export const getBaseUrl = () => cachedBaseUrl;
 export async function loadBaseUrl() {
   try {
     const stored = await AsyncStorage.getItem(STORAGE_KEY);
-    const url = normaliseBaseUrl(stored || "") || DEFAULT_BASE_URL;
+    let url = normaliseBaseUrl(stored || "") || DEFAULT_BASE_URL;
+    const devHost = devServerHost();
+    const devUrl = devHost && !isLocalHostName(devHost) ? `http://${devHost}:8000` : "";
+    // A previously saved outdated cloud server breaks OTP, password reset,
+    // voice SOS and SOS SMS. In Expo dev, switch back to this PC's backend.
+    if (isOutdatedHostedUrl(url) && isPrivateHttpUrl(devUrl)) {
+      url = devUrl;
+      AsyncStorage.setItem(STORAGE_KEY, url).catch(() => {});
+    }
+    // If a previously saved private LAN URL no longer matches the machine
+    // running Metro (DHCP changed the PC's IP), prefer the fresh default so the
+    // app does not point at a dead IP forever.
+    if (
+      stored &&
+      isPrivateHttpUrl(url) &&
+      isPrivateHttpUrl(DEFAULT_BASE_URL) &&
+      devHost &&
+      !isLocalHostName(urlHost(url)) &&
+      urlHost(url) !== devHost
+    ) {
+      url = DEFAULT_BASE_URL;
+      AsyncStorage.setItem(STORAGE_KEY, url).catch(() => {});
+    }
     cachedBaseUrl = url;
     return url;
   } catch (e) {

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Screen from "../../components/Screen";
 import Card from "../../components/Card";
@@ -8,7 +8,7 @@ import AppHeader from "../../components/AppHeader";
 import { SectionHeader, ListRow, Divider } from "../../components/List";
 import { EmptyState, ErrorState } from "../../components/EmptyState";
 import { adminApi } from "../../api/endpoints";
-import { colors, spacing, typography } from "../../theme";
+import { colors, spacing, typography, createThemedStyles } from "../../theme";
 
 export default function AdminScreen({ navigation }) {
   const [loading, setLoading] = useState(true);
@@ -117,7 +117,7 @@ export default function AdminScreen({ navigation }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   center: { alignItems: "center", padding: spacing.xl, gap: spacing.sm },
   muted: { color: colors.textMuted },
   grid: { flexDirection: "row", flexWrap: "wrap", gap: spacing.md },
@@ -125,4 +125,4 @@ const s = StyleSheet.create({
   metricValue: { fontSize: typography.size.lg, fontWeight: typography.weight.black, color: colors.text },
   metricLabel: { fontSize: typography.size.xs, color: colors.textMuted, marginTop: 2 },
   row: { flexDirection: "row", gap: 6 },
-});
+}));

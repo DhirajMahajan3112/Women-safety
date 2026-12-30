@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Screen from "../../components/Screen";
 import Card from "../../components/Card";
@@ -10,7 +10,7 @@ import { EmptyState, ErrorState } from "../../components/EmptyState";
 import { Divider, SectionHeader } from "../../components/List";
 import { incidentsApi, sosApi } from "../../api/endpoints";
 import { formatDateTime, formatDuration, formatRelative, triggerLabel } from "../../utils/format";
-import { colors, spacing, typography } from "../../theme";
+import { colors, spacing, typography, createThemedStyles } from "../../theme";
 
 export default function HistoryScreen({ navigation }) {
   const [alerts, setAlerts] = useState([]);
@@ -44,7 +44,7 @@ export default function HistoryScreen({ navigation }) {
 
   return (
     <Screen>
-      <AppHeader title="History" subtitle="Past alerts and incident reports" />
+      <AppHeader eyebrow="ACTIVITY LOG" title="History" subtitle="Past alerts and incident reports" />
 
       {error ? (
         <ErrorState message={error} onRetry={load} title="Could not load history" />
@@ -119,7 +119,7 @@ export default function HistoryScreen({ navigation }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   flex: { flex: 1 },
   alert: { marginBottom: spacing.md },
   alertHead: { flexDirection: "row", alignItems: "center", gap: spacing.md },
@@ -146,4 +146,4 @@ const s = StyleSheet.create({
   reportBody: { marginTop: spacing.sm, color: colors.text, fontSize: typography.size.base, lineHeight: 20 },
   reportLink: { marginTop: spacing.sm, fontSize: typography.size.xs, color: colors.primary },
   emptyReports: { color: colors.textMuted, fontSize: typography.size.base, lineHeight: 20 },
-});
+}));

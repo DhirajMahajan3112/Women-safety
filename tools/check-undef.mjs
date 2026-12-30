@@ -37,6 +37,9 @@ const GLOBALS = new Set([
   "encodeURI", "decodeURI", "undefined", "arguments", "Intl", "BigInt", "URL",
   "URLSearchParams", "FormData", "Headers", "Request", "Response", "Blob", "File",
   "AbortController", "TextEncoder", "TextDecoder", "structuredClone", "queueMicrotask",
+  "ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array",
+  "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+  "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "Atomics",
   "setTimeout", "clearTimeout", "setInterval", "clearInterval", "requestAnimationFrame",
   "cancelAnimationFrame", "React", "JSX", "__DEV__", "NaN", "Infinity", "fetch",
 ]);

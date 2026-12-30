@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { Platform, StyleSheet, Text, View } from "react-native";
+import { Platform, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { colors, radii, spacing, typography } from "../theme";
+import { colors, radii, spacing, typography, createThemedStyles } from "../theme";
 
 let Network = null;
 let Battery = null;
@@ -68,8 +68,8 @@ export default function DeviceStatusBar() {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   bar: { backgroundColor: colors.warningSoft, borderWidth: 1, borderColor: colors.warningBorder, borderRadius: radii.md, padding: spacing.sm, marginBottom: spacing.md, gap: 4 },
   item: { flexDirection: "row", alignItems: "center", gap: 6 },
   text: { flex: 1, fontSize: typography.size.xs, color: colors.warningDark, fontWeight: typography.weight.semiBold },
-});
+}));

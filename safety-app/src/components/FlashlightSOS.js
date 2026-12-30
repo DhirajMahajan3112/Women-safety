@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { Modal, Pressable, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { SOS_FLASH_PATTERN } from "../utils/safetyTools";
-import { colors, spacing, typography } from "../theme";
+import { colors, spacing, typography, createThemedStyles } from "../theme";
 
 /**
  * Screen-flash SOS (works on all devices). Hardware torch control varies by
@@ -39,11 +39,11 @@ export default function FlashlightSOS({ visible, onClose }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   root: { flex: 1, backgroundColor: "#000", alignItems: "center", justifyContent: "center" },
   on: { backgroundColor: "#FFFFFF" },
   overlay: { alignItems: "center", gap: 8, padding: spacing.xl },
   text: { color: colors.white, fontSize: typography.size.lg, fontWeight: typography.weight.bold },
   sub: { color: "rgba(255,255,255,0.8)", fontSize: typography.size.base },
   textOn: { color: "#111" },
-});
+}));

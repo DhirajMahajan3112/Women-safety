@@ -1,7 +1,7 @@
 import React from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { colors, radii, typography } from "../theme";
+import { colors, radii, typography, createThemedStyles } from "../theme";
 
 /** Small rounded icon button used in headers and cards. */
 export default function IconButton({
@@ -42,10 +42,10 @@ export default function IconButton({
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles(() => ({
   wrap: { borderWidth: 1, alignItems: "center", justifyContent: "center" },
   center: { alignItems: "center", justifyContent: "center" },
-});
+}));
 
 /** Convenience wrapper rendering an Ionicons glyph. */
 export function Ionicon({ name, size = 20, color = colors.text }) {

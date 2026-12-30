@@ -17,8 +17,10 @@ import uuid
 from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-DATA_FILE = os.path.join(ROOT, ".local_db.json")
-STORAGE_DIR = os.path.join(ROOT, ".local_storage")
+# LOCAL_DB_PATH lets a deployed server point this file at a mounted persistent
+# disk (e.g. /var/data/local_db.json on Render) so accounts survive restarts.
+DATA_FILE = os.path.abspath(os.getenv("LOCAL_DB_PATH", "").strip()) if os.getenv("LOCAL_DB_PATH", "").strip() else os.path.join(ROOT, ".local_db.json")
+STORAGE_DIR = os.getenv("LOCAL_STORAGE_PATH", "").strip() or os.path.join(os.path.dirname(DATA_FILE), ".local_storage")
 LOCK = threading.RLock()
 
 TABLES = (
@@ -88,28 +90,43 @@ def _load():
     return {}
 
 
+def _mtime():
+    try:
+        return os.path.getmtime(DATA_FILE)
+    except OSError:
+        return 0.0
+
+
 def _state():
-    global _ROWS, _COUNTERS
+    global _ROWS, _COUNTERS, _LAST_MTIME
     with LOCK:
-        if _ROWS is None:
+        disk_mtime = _mtime()
+        if _ROWS is None or (disk_mtime and disk_mtime > _LAST_MTIME):
             saved = _load()
             _ROWS = {t: saved.get(t, []) for t in TABLES}
             _COUNTERS = saved.get("_counters", {})
+            _LAST_MTIME = disk_mtime
         return _ROWS
 
 
 _ROWS = None
 _COUNTERS = {}
+_LAST_MTIME = 0.0
 
 
 def _save():
+    global _LAST_MTIME
     with LOCK:
         payload = dict(_state())
         payload["_counters"] = _COUNTERS
+        folder = os.path.dirname(DATA_FILE)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
         tmp = DATA_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=1, default=str)
         os.replace(tmp, DATA_FILE)
+        _LAST_MTIME = _mtime()
 
 
 def _copy(row):
@@ -142,6 +159,20 @@ class Query:
 
     def eq(self, column, value):
         self._filters.append(lambda r: r.get(column) == value)
+        return self
+
+    def ilike(self, column, pattern):
+        import re
+        raw = str(pattern or "")
+        if "%" in raw or "_" in raw:
+            rx = re.compile(
+                "^" + "".join(".*" if c == "%" else "." if c == "_" else re.escape(c) for c in raw) + "$",
+                re.IGNORECASE,
+            )
+            self._filters.append(lambda r: bool(rx.match(str(r.get(column) or ""))))
+        else:
+            needle = raw.lower()
+            self._filters.append(lambda r: str(r.get(column) or "").lower() == needle)
         return self
 
     def in_(self, column, values):

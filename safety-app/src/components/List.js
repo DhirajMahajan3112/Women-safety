@@ -1,14 +1,18 @@
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { colors, radii, spacing, typography } from "../theme";
+import { LinearGradient } from "expo-linear-gradient";
+import { colors, fonts, gradients, radii, shadows, spacing, typography, createThemedStyles } from "../theme";
 
-/** Section title with an optional "see all" action. */
+/** Section title with optional "see all" action and aurora marker. */
 export function SectionHeader({ title, action, onAction, style }) {
   return (
     <View style={[s.header, style]}>
-      <Text style={s.title}>{title}</Text>
+      <View style={s.headerLeft}>
+        <LinearGradient colors={gradients.primary} start={{ x: 0, y: 0 }} end={{ x: 0, y: 1 }} style={s.headerMark} />
+        <Text style={s.title}>{title}</Text>
+      </View>
       {action ? (
-        <Pressable onPress={onAction} hitSlop={10}>
+        <Pressable onPress={onAction} hitSlop={10} style={({ pressed }) => pressed && { opacity: 0.65 }}>
           <Text style={s.action}>{action}</Text>
         </Pressable>
       ) : null}
@@ -16,7 +20,7 @@ export function SectionHeader({ title, action, onAction, style }) {
   );
 }
 
-/** Generic tappable row used across lists. */
+/** Generic tappable row used across lists and settings. */
 export function ListRow({
   icon,
   title,
@@ -26,37 +30,9 @@ export function ListRow({
   danger = false,
   style,
 }) {
-  const baseStyle = [s.row];
-
-  if (!onPress) {
-    return (
-      <View style={[baseStyle, style]}>
-        {icon ? <View style={s.icon}>{icon}</View> : null}
-        <View style={s.rowText}>
-          <Text style={[s.rowTitle, danger && { color: colors.danger }]} numberOfLines={1}>
-            {title}
-          </Text>
-          {subtitle ? (
-            <Text style={s.rowSubtitle} numberOfLines={2}>
-              {subtitle}
-            </Text>
-          ) : null}
-        </View>
-        {right ? <View style={s.right}>{right}</View> : null}
-      </View>
-    );
-  }
-
-  return (
-    <Pressable
-      onPress={onPress}
-      style={({ pressed }) => [
-        baseStyle,
-        pressed ? { backgroundColor: colors.surfaceAlt } : null,
-        style,
-      ]}
-    >
-      {icon ? <View style={s.icon}>{icon}</View> : null}
+  const content = (
+    <>
+      {icon ? <View style={[s.icon, danger && { backgroundColor: colors.dangerSoft, borderColor: colors.dangerBorder }]}>{icon}</View> : null}
       <View style={s.rowText}>
         <Text style={[s.rowTitle, danger && { color: colors.danger }]} numberOfLines={1}>
           {title}
@@ -68,11 +44,24 @@ export function ListRow({
         ) : null}
       </View>
       {right ? <View style={s.right}>{right}</View> : null}
+    </>
+  );
+
+  if (!onPress) {
+    return <View style={[s.row, style]}>{content}</View>;
+  }
+
+  return (
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [s.row, pressed ? { backgroundColor: colors.surfaceAlt } : null, style]}
+    >
+      {content}
     </Pressable>
   );
 }
 
-/** Compact metric card. */
+/** Compact glass metric card. */
 export function StatCard({ icon, label, value, tone = "primary", style }) {
   const toneColor = {
     primary: colors.primary,
@@ -80,11 +69,15 @@ export function StatCard({ icon, label, value, tone = "primary", style }) {
     danger: colors.danger,
     warning: colors.warning,
     neutral: colors.textMuted,
-  }[tone];
+    accent: colors.accent,
+  }[tone] || colors.primary;
 
   return (
     <View style={[s.stat, style]}>
-      {icon ? <View style={[s.statIcon, { backgroundColor: `${toneColor}18` }]}>{icon}</View> : null}
+      <View style={s.statTop}>
+        {icon ? <View style={[s.statIcon, { backgroundColor: `${toneColor}1F`, borderColor: `${toneColor}40` }]}>{icon}</View> : null}
+        <View style={[s.liveDot, { backgroundColor: toneColor, shadowColor: toneColor }]} />
+      </View>
       <Text style={s.statValue} numberOfLines={1}>
         {value}
       </Text>
@@ -95,31 +88,54 @@ export function StatCard({ icon, label, value, tone = "primary", style }) {
   );
 }
 
-/** Square quick action tile. */
-export function QuickAction({ icon, label, onPress, tone = "primary", style }) {
+/** Glass quick-action tile with gradient icon well. */
+export function QuickAction({ icon, label, onPress, tone = "primary", style, hint }) {
   const toneColor = {
     primary: colors.primary,
     danger: colors.danger,
     success: colors.success,
     warning: colors.warning,
+    info: colors.info,
     neutral: colors.text,
-  }[tone];
+  }[tone] || colors.primary;
+  const tileGradient = {
+    danger: gradients.danger,
+    success: gradients.success,
+    warning: gradients.warning,
+    info: gradients.info,
+    primary: gradients.primary,
+    neutral: gradients.primary,
+  }[tone] || gradients.primary;
 
   return (
     <Pressable
       onPress={onPress}
-      style={({ pressed }) => [s.tile, pressed && { opacity: 0.75 }, style]}
+      style={({ pressed }) => [s.tile, pressed && { opacity: 0.88, transform: [{ scale: 0.97 }] }, style]}
       accessibilityRole="button"
     >
-      <View style={[s.tileIcon, { backgroundColor: `${toneColor}14` }]}>{icon}</View>
+      <LinearGradient
+        pointerEvents="none"
+        colors={[`${toneColor}24`, "rgba(255,255,255,0)"]}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
+        style={s.tileGlow}
+      />
+      <LinearGradient colors={tileGradient} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={s.tileIcon}>
+        {icon}
+      </LinearGradient>
       <Text style={s.tileLabel} numberOfLines={2}>
         {label}
       </Text>
+      {hint ? (
+        <Text style={s.tileHint} numberOfLines={1}>
+          {hint}
+        </Text>
+      ) : null}
     </Pressable>
   );
 }
 
-/** Segmented control for small choices (crowd level, light, trigger type). */
+/** Segmented control for small choices (crowd level, light, travel mode). */
 export function SegmentedControl({ options, value, onChange, style }) {
   return (
     <View style={[s.segment, style]}>
@@ -131,6 +147,15 @@ export function SegmentedControl({ options, value, onChange, style }) {
             onPress={() => onChange(opt.value)}
             style={[s.segmentItem, active && s.segmentItemActive]}
           >
+            {active ? (
+              <LinearGradient
+                pointerEvents="none"
+                colors={gradients.primaryCompact}
+                start={{ x: 0, y: 0.5 }}
+                end={{ x: 1, y: 0.5 }}
+                style={[StyleSheet.absoluteFill, { borderRadius: radii.md }]}
+              />
+            ) : null}
             <Text style={[s.segmentText, active && s.segmentTextActive]}>{opt.label}</Text>
           </Pressable>
         );
@@ -144,68 +169,95 @@ export function Divider({ style }) {
   return <View style={[s.divider, style]} />;
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   header: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    marginTop: spacing.lg,
-    marginBottom: spacing.sm,
+    marginTop: spacing.xl,
+    marginBottom: spacing.md,
   },
-  title: { fontSize: typography.size.md, fontWeight: typography.weight.bold, color: colors.text },
-  action: { color: colors.primary, fontSize: typography.size.sm, fontWeight: typography.weight.bold },
+  headerLeft: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
+  headerMark: { width: 4, height: 16, borderRadius: 2 },
+  title: {
+    fontSize: typography.size.sm,
+    fontWeight: typography.weight.bold,
+    color: colors.textMuted,
+    textTransform: "uppercase",
+    letterSpacing: 1.4,
+    fontFamily: fonts.bodyBold,
+  },
+  action: { color: colors.primary, fontSize: typography.size.sm, fontWeight: typography.weight.bold, fontFamily: fonts.bodyBold },
 
   row: {
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.md,
-    paddingVertical: spacing.md,
+    paddingVertical: spacing.md + 2,
     paddingHorizontal: spacing.base,
   },
-  icon: { width: 38, height: 38, borderRadius: radii.md, backgroundColor: colors.primarySoft, alignItems: "center", justifyContent: "center" },
+  icon: {
+    width: 42,
+    height: 42,
+    borderRadius: 14,
+    backgroundColor: colors.primarySoft,
+    borderWidth: 1,
+    borderColor: colors.primaryBorder,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   rowText: { flex: 1 },
-  rowTitle: { fontSize: typography.size.base, fontWeight: typography.weight.semiBold, color: colors.text },
-  rowSubtitle: { fontSize: typography.size.sm, color: colors.textMuted, marginTop: 2 },
+  rowTitle: { fontSize: typography.size.base, fontWeight: typography.weight.semiBold, color: colors.text, fontFamily: fonts.bodySemiBold },
+  rowSubtitle: { fontSize: typography.size.sm, color: colors.textMuted, marginTop: 2, lineHeight: 18, fontFamily: fonts.body },
   right: { alignItems: "flex-end", gap: spacing.xs },
 
   stat: {
     flex: 1,
-    backgroundColor: colors.surface,
-    borderRadius: radii.lg,
+    backgroundColor: colors.glass,
+    borderRadius: radii.xl,
     borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-    gap: 2,
+    borderColor: colors.glassBorder,
+    padding: spacing.base,
+    overflow: "hidden",
+    ...shadows.card,
   },
-  statIcon: { width: 32, height: 32, borderRadius: radii.sm, alignItems: "center", justifyContent: "center", marginBottom: spacing.xs },
-  statValue: { fontSize: typography.size.xl, fontWeight: typography.weight.extraBold, color: colors.text },
-  statLabel: { fontSize: typography.size.sm, color: colors.textMuted },
+  statTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: spacing.sm },
+  statIcon: { width: 34, height: 34, borderRadius: 12, borderWidth: 1, alignItems: "center", justifyContent: "center" },
+  liveDot: { width: 7, height: 7, borderRadius: 4, shadowOpacity: 0.9, shadowRadius: 6, shadowOffset: { width: 0, height: 0 } },
+  statValue: { fontSize: typography.size.xxl, fontFamily: fonts.displayBold, color: colors.text, letterSpacing: -0.6 },
+  statLabel: { fontSize: typography.size.sm, color: colors.textMuted, marginTop: 2, fontFamily: fonts.body },
 
   tile: {
     flexGrow: 1,
     flexBasis: "30%",
-    backgroundColor: colors.surface,
-    borderRadius: radii.lg,
+    backgroundColor: colors.glass,
+    borderRadius: radii.xl,
     borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
+    borderColor: colors.glassBorder,
+    padding: spacing.md + 2,
     gap: spacing.sm,
-    minHeight: 96,
+    minHeight: 112,
+    overflow: "hidden",
+    ...shadows.card,
   },
-  tileIcon: { width: 38, height: 38, borderRadius: radii.md, alignItems: "center", justifyContent: "center" },
-  tileLabel: { fontSize: typography.size.sm, fontWeight: typography.weight.semiBold, color: colors.text, lineHeight: 18 },
+  tileGlow: { ...StyleSheet.absoluteFillObject },
+  tileIcon: { width: 42, height: 42, borderRadius: 14, alignItems: "center", justifyContent: "center" },
+  tileLabel: { fontSize: typography.size.sm + 0.5, fontWeight: typography.weight.semiBold, color: colors.text, lineHeight: 19, fontFamily: fonts.bodySemiBold },
+  tileHint: { fontSize: 10, color: colors.textSubtle, marginTop: -4, fontFamily: fonts.body },
 
   segment: {
     flexDirection: "row",
     backgroundColor: colors.surfaceSunken,
-    borderRadius: radii.md,
-    padding: 3,
-    gap: 3,
+    borderRadius: radii.md + 2,
+    padding: 4,
+    gap: 4,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
-  segmentItem: { flex: 1, paddingVertical: spacing.sm, borderRadius: radii.sm, alignItems: "center" },
-  segmentItemActive: { backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
-  segmentText: { fontSize: typography.size.sm, fontWeight: typography.weight.semiBold, color: colors.textMuted },
-  segmentTextActive: { color: colors.text },
+  segmentItem: { flex: 1, paddingVertical: spacing.sm + 1, borderRadius: radii.md, alignItems: "center", justifyContent: "center", overflow: "hidden" },
+  segmentItemActive: {},
+  segmentText: { fontSize: typography.size.sm, fontWeight: typography.weight.semiBold, color: colors.textMuted, fontFamily: fonts.bodySemiBold },
+  segmentTextActive: { color: colors.white, fontFamily: fonts.bodyBold },
 
-  divider: { height: 1, backgroundColor: colors.border },
-});
+  divider: { height: StyleSheet.hairlineWidth, backgroundColor: colors.border },
+}));

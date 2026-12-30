@@ -1,8 +1,8 @@
 import React from "react";
-import { StyleSheet, Text, View } from "react-native";
-import { colors, radii, riskColors, spacing, typography } from "../theme";
+import { Text, View } from "react-native";
+import { colors, fonts, radii, riskColors, spacing, typography, createThemedStyles } from "../theme";
 
-/** Small pill badge. `tone` accepts a semantic name from the palette. */
+/** Small glass pill badge. `tone` accepts a semantic palette name. */
 export default function Badge({
   label,
   tone = "neutral",
@@ -11,6 +11,7 @@ export default function Badge({
   borderColor,
   style,
   uppercase = false,
+  dot = false,
 }) {
   const palette = {
     neutral: { fg: colors.textMuted, bg: colors.surfaceSunken, border: colors.border },
@@ -32,12 +33,14 @@ export default function Badge({
         style,
       ]}
     >
+      {dot ? <View style={[s.dot, { backgroundColor: color || palette.fg }]} /> : null}
       <Text
         style={[
           s.text,
           {
             color: color || palette.fg,
             textTransform: uppercase ? "uppercase" : "none",
+            letterSpacing: uppercase ? 0.8 : 0.1,
           },
         ]}
       >
@@ -59,17 +62,17 @@ export function RiskBadge({ level, label, style }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles(() => ({
   badge: {
     flexDirection: "row",
     alignItems: "center",
-    gap: spacing.xs,
+    gap: 6,
     paddingHorizontal: spacing.md,
-    paddingVertical: 5,
+    paddingVertical: 6,
     borderRadius: radii.pill,
     borderWidth: 1,
     alignSelf: "flex-start",
   },
   dot: { width: 7, height: 7, borderRadius: 4 },
-  text: { fontSize: typography.size.sm, fontWeight: typography.weight.bold },
-});
+  text: { fontSize: typography.size.xs + 1, fontWeight: typography.weight.bold, fontFamily: fonts.bodyBold },
+}));

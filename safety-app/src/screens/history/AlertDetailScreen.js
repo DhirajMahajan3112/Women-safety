@@ -11,7 +11,7 @@ import { Divider } from "../../components/List";
 import { sosApi } from "../../api/endpoints";
 import { MAP_PROVIDER } from "../../utils/maps";
 import { formatDateTime, formatDuration, triggerLabel } from "../../utils/format";
-import { colors, radii, spacing, typography } from "../../theme";
+import { colors, radii, spacing, typography, createThemedStyles } from "../../theme";
 
 export default function AlertDetailScreen({ route, navigation }) {
   const { alertId } = route.params || {};
@@ -144,7 +144,7 @@ export default function AlertDetailScreen({ route, navigation }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   flex: { flex: 1 },
   card: { marginBottom: spacing.base },
   head: { flexDirection: "row", alignItems: "flex-start", gap: spacing.md },
@@ -167,4 +167,4 @@ const s = StyleSheet.create({
   trailRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, paddingVertical: 4 },
   trailDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.primary },
   trailText: { fontSize: typography.size.sm, color: colors.textMuted },
-});
+}));

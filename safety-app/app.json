@@ -6,7 +6,7 @@
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "suraksha",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.suraksha.safety",
@@ -16,7 +16,8 @@
         "NSCameraUsageDescription": "Suraksha uses the camera so you can attach photo evidence to a safety report.",
         "NSPhotoLibraryUsageDescription": "Suraksha lets you attach photos from your library as evidence in a safety report.",
         "NSContactsUsageDescription": "Suraksha can import trusted contacts from your address book (only with your permission).",
-        "NSMicrophoneUsageDescription": "Suraksha may use the microphone for optional voice safety features when you enable them."
+        "NSMicrophoneUsageDescription": "Suraksha uses the microphone when you turn on Voice SOS to listen for your chosen wake phrase.",
+        "NSSpeechRecognitionUsageDescription": "Suraksha uses speech recognition to detect your custom voice activation phrase for SOS."
       }
     },
     "android": {
@@ -37,7 +38,8 @@
         "CAMERA",
         "READ_CONTACTS",
         "READ_MEDIA_IMAGES",
-        "POST_NOTIFICATIONS"
+        "POST_NOTIFICATIONS",
+        "RECORD_AUDIO"
       ],
       "blockedPermissions": []
     },
@@ -51,7 +53,7 @@
         {
           "image": "./assets/splash-icon.png",
           "resizeMode": "contain",
-          "backgroundColor": "#4F46E5"
+          "backgroundColor": "#070C1C"
         }
       ],
       [
@@ -74,7 +76,7 @@
       [
         "expo-notifications",
         {
-          "color": "#4F46E5"
+          "color": "#7C6CFF"
         }
       ],
       [
@@ -89,7 +91,7 @@
       "expo-status-bar"
     ],
     "extra": {
-      "apiUrl": "http://localhost:8000"
+      "apiUrl": ""
     }
   }
 }

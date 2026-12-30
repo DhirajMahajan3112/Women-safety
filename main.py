@@ -3,14 +3,19 @@ Women / Personal Safety App - FastAPI backend
 Run:  uvicorn main:app --host 0.0.0.0 --port 8000
 Docs: http://localhost:8000/docs
 """
+import base64
+import concurrent.futures
 import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import smtplib
+import threading
 import time
 import uuid
+from urllib.parse import quote, unquote, urlencode
 from email.message import EmailMessage
 from fastapi_offline import FastAPIOffline
 from datetime import datetime, timedelta, timezone
@@ -25,10 +30,12 @@ from dotenv import load_dotenv
 from fastapi import (BackgroundTasks, Depends, FastAPI, File, Form,
                      HTTPException, Query, Request, UploadFile)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from supabase import create_client
+
+from voice_stt import stt_status, transcribe_audio_bytes, warm_voice_stt
 
 load_dotenv(override=True)
 
@@ -70,6 +77,11 @@ BUCKET = os.getenv("STORAGE_BUCKET", "evidence")
 TWILIO_SID = os.getenv("TWILIO_SID", "")
 TWILIO_TOKEN = os.getenv("TWILIO_TOKEN", "")
 TWILIO_FROM = os.getenv("TWILIO_FROM", "")
+FAST2SMS_API_KEY = os.getenv("FAST2SMS_API_KEY", "").strip()
+MSG91_API_KEY = os.getenv("MSG91_API_KEY", "").strip()
+MSG91_SENDER_ID = os.getenv("MSG91_SENDER_ID", "SURAKS").strip()
+MSG91_TEMPLATE_ID = os.getenv("MSG91_TEMPLATE_ID", "").strip()
+MSG91_ROUTE = os.getenv("MSG91_ROUTE", "4").strip()
 SMTP_HOST = os.getenv("SMTP_HOST", "")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USER = os.getenv("SMTP_USER", "")
@@ -154,6 +166,43 @@ def norm_phone(p: str) -> str:
     return "+" + digits
 
 
+def public_base_url(request: Optional[Request] = None) -> str:
+    """Public URL of this API used inside links sent by SMS / email.
+
+    On Render, RENDER_EXTERNAL_URL is provided automatically (https://...onrender.com).
+    Otherwise BASE_URL is used unless it is localhost and we know the real request host.
+    """
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if render_url:
+        return render_url
+    base = (BASE_URL or "").strip().rstrip("/")
+    is_local_base = (not base) or ("localhost" in base) or ("127.0.0.1" in base)
+    if request is not None and (is_local_base or APP_ENV in ("prod", "production")):
+        fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+        fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        scheme = fwd_proto or request.url.scheme
+        host = fwd_host or request.headers.get("host") or request.url.netloc
+        if host and "localhost" not in host and "127.0.0.1" not in host:
+            return f"{scheme}://{host}".rstrip("/")
+    return base or "http://localhost:8000"
+
+
+def public_app_url(request: Optional[Request] = None) -> str:
+    app_url = (APP_URL or "").strip().rstrip("/")
+    if app_url and "localhost" not in app_url and "127.0.0.1" not in app_url:
+        return app_url
+    return public_base_url(request)
+
+
+def is_deliverable_phone(p: Optional[str]) -> bool:
+    """False for empty numbers and synthetic '+g...' Google-only placeholders."""
+    s = (p or "").strip()
+    if not s or s.startswith("+g"):
+        return False
+    d = norm_phone(s)
+    return bool(d and len(d) >= 11 and d[1:].isdigit())
+
+
 def haversine_m(lat1, lng1, lat2, lng2) -> float:
     r = 6371000
     p1, p2 = math.radians(lat1), math.radians(lat2)
@@ -174,25 +223,122 @@ def signed_url(path: Optional[str], seconds: int = 3600) -> Optional[str]:
         return None
 
 
-# ---- SMS (Twilio, optional) ----------------------------------------------
-def send_sms(to: str, body: str) -> bool:
-    if not (TWILIO_SID and TWILIO_TOKEN and TWILIO_FROM):
-        print(f"[SMS skipped - Twilio not configured] to={to} body={body}")
-        return False
+# ---- SMS (Twilio / Fast2SMS / MSG91) ---------------------------------------
+def sms_providers_status() -> dict:
+    return {
+        "twilio": bool(TWILIO_SID and TWILIO_TOKEN and TWILIO_FROM),
+        "fast2sms": bool(FAST2SMS_API_KEY),
+        "msg91": bool(MSG91_API_KEY),
+    }
+
+
+def sms_configured() -> bool:
+    return any(sms_providers_status().values())
+
+
+def _sms_twilio(dest: str, body: str) -> tuple[bool, str]:
     try:
         r = httpx.post(
             f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_SID}/Messages.json",
             auth=(TWILIO_SID, TWILIO_TOKEN),
-            data={"To": to, "From": TWILIO_FROM, "Body": body},
-            timeout=15,
+            data={"To": dest, "From": TWILIO_FROM, "Body": body},
+            timeout=6,
         )
-        ok = r.status_code in (200, 201)
-        if not ok:
-            print("Twilio error:", r.status_code, r.text[:200])
-        return ok
+        if r.status_code in (200, 201):
+            return True, "sent via Twilio"
+        detail = r.text[:180]
+        try:
+            detail = r.json().get("message") or detail
+        except Exception:  # noqa: BLE001
+            pass
+        return False, f"Twilio HTTP {r.status_code}: {detail}"
     except Exception as e:  # noqa: BLE001
-        print("SMS exception:", e)
-        return False
+        return False, f"Twilio error: {type(e).__name__} {str(e)[:100]}"
+
+
+def _sms_fast2sms(dest: str, body: str) -> tuple[bool, str]:
+    # Fast2SMS delivers to 10-digit Indian mobile numbers only.
+    if not (dest.startswith("+91") and len(dest) == 13 and dest[3:].isdigit()):
+        return False, "Fast2SMS only supports +91 Indian mobile numbers"
+    local = dest[3:]
+    try:
+        r = httpx.post(
+            "https://www.fast2sms.com/dev/bulkV2",
+            headers={"authorization": FAST2SMS_API_KEY},
+            json={"route": "q", "message": body[:480], "language": "english",
+                  "flash": 0, "numbers": local},
+            timeout=6,
+        )
+        data = r.json() if r.content else {}
+        if r.status_code == 200 and (data.get("return") is True or data.get("return") == "true"):
+            return True, "sent via Fast2SMS"
+        msg = data.get("message") if isinstance(data, dict) else r.text[:150]
+        return False, f"Fast2SMS: {msg}"
+    except Exception as e:  # noqa: BLE001
+        return False, f"Fast2SMS error: {type(e).__name__} {str(e)[:100]}"
+
+
+def _sms_msg91(dest: str, body: str) -> tuple[bool, str]:
+    try:
+        digits = dest.lstrip("+")
+        if MSG91_TEMPLATE_ID:
+            r = httpx.post(
+                "https://control.msg91.com/api/v5/flow/",
+                headers={"authkey": MSG91_API_KEY, "Content-Type": "application/json"},
+                json={"template_id": MSG91_TEMPLATE_ID, "short_url": "1",
+                      "recipients": [{"mobiles": digits}]},
+                timeout=6,
+            )
+        else:
+            r = httpx.post(
+                "https://api.msg91.com/api/v2/sendhttp.php",
+                params={"authkey": MSG91_API_KEY, "mobiles": digits, "message": body[:480],
+                        "sender": MSG91_SENDER_ID, "route": MSG91_ROUTE,
+                        "country": "91" if dest.startswith("+91") else "0",
+                        "response": "json"},
+                timeout=6,
+            )
+        txt = (r.text or "").strip()
+        low = txt.lower()
+        if r.status_code in (200, 201) and "error" not in low[:160] and '"type":"error"' not in low.replace(" ", ""):
+            return True, "sent via MSG91"
+        return False, f"MSG91 HTTP {r.status_code}: {txt[:160]}"
+    except Exception as e:  # noqa: BLE001
+        return False, f"MSG91 error: {type(e).__name__} {str(e)[:100]}"
+
+
+def send_sms_result(to: str, body: str) -> dict:
+    """Sends SMS synchronously via configured gateways and reports the real outcome."""
+    dest = norm_phone(to) if is_deliverable_phone(to) else ""
+    if not dest:
+        print(f"[SMS skipped - invalid phone] to={to}")
+        return {"ok": False, "provider": None, "detail": "Invalid or placeholder phone number"}
+    providers = sms_providers_status()
+    errors = []
+    attempts = [
+        ("twilio", providers["twilio"], _sms_twilio),
+        ("fast2sms", providers["fast2sms"], _sms_fast2sms),
+        ("msg91", providers["msg91"], _sms_msg91),
+    ]
+    for name, enabled, fn in attempts:
+        if not enabled:
+            continue
+        ok, detail = fn(dest, body)
+        if ok:
+            return {"ok": True, "provider": name, "detail": detail}
+        errors.append(detail)
+        print(f"[SMS {name} failed] {detail}")
+    detail = "; ".join(errors) if errors else (
+        "No SMS gateway configured on the server. Add TWILIO_SID/TWILIO_TOKEN/TWILIO_FROM "
+        "(note: Twilio trial only texts verified numbers), FAST2SMS_API_KEY, or MSG91_API_KEY."
+    )
+    if not providers["twilio"] and not providers["fast2sms"] and not providers["msg91"]:
+        print(f"[SMS skipped - gateway not configured] to={dest} body={body}")
+    return {"ok": False, "provider": None, "detail": detail}
+
+
+def send_sms(to: str, body: str) -> bool:
+    return bool(send_sms_result(to, body).get("ok"))
 
 
 # ---- FCM push (optional) --------------------------------------------------
@@ -215,7 +361,8 @@ def fcm_init() -> bool:
         else:
             _fcm_ready = False
             return False
-        firebase_admin.initialize_app(cred)
+        if not firebase_admin._apps:
+            firebase_admin.initialize_app(cred)
         _fcm_ready = True
     except Exception as e:  # noqa: BLE001
         print("FCM init failed:", e)
@@ -223,8 +370,8 @@ def fcm_init() -> bool:
     return _fcm_ready
 
 
-def send_push(token: str, title: str, body: str, data: dict) -> None:
-    """Send a push notification to one device.
+def send_push(token: str, title: str, body: str, data: dict) -> bool:
+    """Send a push notification to one device; returns True when accepted.
 
     The app stores the token with a provider prefix so one column is enough:
       * "fcm:<token>"  -> native FCM token, delivered with firebase-admin
@@ -232,20 +379,19 @@ def send_push(token: str, title: str, body: str, data: dict) -> None:
       * "<token>"      -> assumed to be a raw FCM token (older installs)
     """
     if not token:
-        return
+        return False
     provider, _, raw = token.partition(":")
     if provider not in ("fcm", "expo"):
         provider, raw = "fcm", token
     raw = raw.strip()
     if not raw:
-        return
+        return False
 
     if provider == "expo":
-        _send_expo_push(raw, title, body, data)
-        return
+        return _send_expo_push(raw, title, body, data)
 
     if not fcm_init():
-        return
+        return False
     try:
         from firebase_admin import messaging
         messaging.send(messaging.Message(
@@ -254,11 +400,13 @@ def send_push(token: str, title: str, body: str, data: dict) -> None:
             data={k: str(v) for k, v in data.items()},
             android=messaging.AndroidConfig(priority="high"),
         ))
+        return True
     except Exception as e:  # noqa: BLE001
         print("FCM send error:", e)
+        return False
 
 
-def _send_expo_push(expo_token: str, title: str, body: str, data: dict) -> None:
+def _send_expo_push(expo_token: str, title: str, body: str, data: dict) -> bool:
     """Delivers an Expo push token through Expo's push service."""
     payload = {
         "to": expo_token,
@@ -270,52 +418,119 @@ def _send_expo_push(expo_token: str, title: str, body: str, data: dict) -> None:
         "priority": "high",
     }
     try:
-        r = httpx.post("https://exp.host/--/api/v2/push/send", json=payload, timeout=15)
+        r = httpx.post("https://exp.host/--/api/v2/push/send", json=payload, timeout=10)
         if r.status_code >= 300:
             print("Expo push error:", r.status_code, r.text[:200])
+            return False
+        try:
+            body_json = r.json()
+            ticket = body_json.get("data")
+            if isinstance(ticket, dict) and ticket.get("status") == "error":
+                print("Expo push ticket error:", ticket)
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        return True
     except Exception as e:  # noqa: BLE001
         print("Expo push exception:", e)
+        return False
+
+
+def _push_tokens_for_contact_phones(phones: set[str]) -> list[str]:
+    """Find push tokens for contact phone numbers regardless of stored format."""
+    if not phones:
+        return []
+    wanted = set()
+    for p in phones:
+        n = norm_phone(p)
+        if n:
+            wanted.add(n)
+            if n.startswith("+91"):
+                wanted.add(n[1:])
+                wanted.add(n[3:])
+    found: list[str] = []
+    seen_tokens = set()
+    try:
+        rows = db.table("users").select("phone,fcm_token").limit(2000).execute().data
+    except Exception as e:  # noqa: BLE001
+        print("push lookup error:", e)
+        return []
+    for u in rows:
+        tok = u.get("fcm_token")
+        if not tok or tok in seen_tokens:
+            continue
+        up = (u.get("phone") or "").strip()
+        variants = {up, norm_phone(up)}
+        n = norm_phone(up)
+        if n.startswith("+91"):
+            variants.update({n[1:], n[3:]})
+        if variants & wanted:
+            seen_tokens.add(tok)
+            found.append(tok)
+    return found
+
+
+def _parallel_call(fn, items: list):
+    if not items:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
+        futs = [pool.submit(fn, *it) for it in items]
+        out = []
+        for f in futs:
+            try:
+                out.append(f.result(timeout=20))
+            except Exception:  # noqa: BLE001
+                out.append(None)
+        return out
 
 
 def notify_contacts(user_name: str, contacts: list, link: str,
-                    lat: float, lng: float, alert_id: str) -> None:
-    """Runs in background after /sos/start has already responded."""
-    maps = f"https://maps.google.com/?q={lat},{lng}"
-    msg = (f"EMERGENCY! {user_name} needs help. "
-           f"Live location: {link}  Map: {maps}")
-    phones = []
-    for c in contacts:
-        send_sms(c["phone"], msg)
-        phones.append(c["phone"])
-    # contacts who also use the app get a push notification
-    if phones:
-        try:
-            users = db.table("users").select("fcm_token").in_("phone", phones).execute().data
-            for u in users:
-                if u.get("fcm_token"):
-                    send_push(u["fcm_token"], "EMERGENCY ALERT",
-                              f"{user_name} needs help!",
-                              {"type": "sos", "track_link": link,
-                               "lat": lat, "lng": lng, "alert_id": alert_id})
-        except Exception as e:  # noqa: BLE001
-            print("push lookup error:", e)
+                    lat: float, lng: float, alert_id: str) -> dict:
+    """Sends emergency SMS + push to all contacts and reports real counts."""
+    maps = f"https://maps.google.com/?q={lat},{lng}" if (lat or lng) else ""
+    msg = f"EMERGENCY! {user_name} needs help. Live location: {link}" + (f" Map: {maps}" if maps else " (GPS locating...)")
+    valid = [c for c in contacts if is_deliverable_phone(c.get("phone"))]
+    sms_results = _parallel_call(send_sms_result, [(c["phone"], msg) for c in valid])
+    sms_sent = sum(1 for r in sms_results if r and r.get("ok"))
+    sms_details = [r.get("detail") for r in sms_results if r and not r.get("ok") and r.get("detail")]
+
+    push_tokens = _push_tokens_for_contact_phones({c["phone"] for c in valid})
+    push_results = _parallel_call(
+        send_push,
+        [(tok, "EMERGENCY ALERT", f"{user_name} needs help!",
+          {"type": "sos", "track_link": link, "lat": lat, "lng": lng, "alert_id": alert_id})
+         for tok in push_tokens],
+    )
+    push_sent = sum(1 for ok in push_results if ok)
+    provider = next((r.get("provider") for r in sms_results if r and r.get("ok") and r.get("provider")), None)
+    return {
+        "sms_sent": sms_sent,
+        "sms_total": len(valid),
+        "push_sent": push_sent,
+        "push_total": len(push_tokens),
+        "sms_configured": sms_configured(),
+        "sms_provider": provider,
+        "detail": sms_details[0] if sms_details else "",
+        "contacts_count": len(contacts),
+    }
 
 
-def notify_safe(user_name: str, contacts: list, alert_id: Optional[str] = None) -> None:
-    for c in contacts:
-        send_sms(c["phone"], f"{user_name} has marked themselves SAFE. Alert closed.")
-    # Push "safe" status to contacts who also use the app
-    phones = [c["phone"] for c in contacts if c.get("phone")]
-    if phones:
-        try:
-            users = db.table("users").select("fcm_token").in_("phone", phones).execute().data
-            for u in users:
-                if u.get("fcm_token"):
-                    send_push(u["fcm_token"], "Safety update",
-                              f"{user_name} marked themselves safe.",
-                              {"type": "sos_resolved", "alert_id": alert_id or ""})
-        except Exception as e:  # noqa: BLE001
-            print("safe push lookup error:", e)
+def notify_safe(user_name: str, contacts: list, alert_id: Optional[str] = None) -> dict:
+    valid = [c for c in contacts if is_deliverable_phone(c.get("phone"))]
+    sms_results = _parallel_call(
+        send_sms_result,
+        [(c["phone"], f"{user_name} has marked themselves SAFE. Alert closed.") for c in valid],
+    )
+    sms_sent = sum(1 for r in sms_results if r and r.get("ok"))
+    push_tokens = _push_tokens_for_contact_phones({c["phone"] for c in valid})
+    push_results = _parallel_call(
+        send_push,
+        [(tok, "Safety update", f"{user_name} marked themselves safe.",
+          {"type": "sos_resolved", "alert_id": alert_id or ""})
+         for tok in push_tokens],
+    )
+    push_sent = sum(1 for ok in push_results if ok)
+    return {"sms_sent": sms_sent, "sms_total": len(valid), "push_sent": push_sent, "push_total": len(push_tokens)}
 
 
 # --------------------------------------------------------------------------
@@ -429,6 +644,91 @@ def admin_user(request: Request, uid: str = Depends(current_user)) -> str:
     raise HTTPException(403, "Admin access required")
 
 
+def _phone_variants(raw: str) -> list[str]:
+    s = (raw or "").strip()
+    if not s:
+        return []
+    out = [s]
+    if s.startswith("+"):
+        out.append(s[1:])
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if digits:
+        out.append("+" + digits)
+        out.append(digits)
+    n = norm_phone(s)
+    if n and n[1:].isdigit():
+        out.append(n)
+        out.append(n[1:])
+        if n.startswith("+91"):
+            out.append(n[3:])
+    seen, uniq = set(), []
+    for v in out:
+        if v and v not in seen:
+            seen.add(v)
+            uniq.append(v)
+    return uniq
+
+
+def _scan_users(select_cols: str = "*", limit: int = 2000) -> list[dict]:
+    try:
+        return db.table("users").select(select_cols).limit(limit).execute().data or []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _find_user_by_identifier(identifier: Optional[str], select_cols: str = "*") -> Optional[dict]:
+    """Finds a user by phone (any common format) or case-insensitive email."""
+    ident = (identifier or "").strip()
+    if not ident:
+        return None
+    if "@" in ident:
+        low = ident.lower()
+        try:
+            rows = db.table("users").select(select_cols).ilike("email", ident).limit(10).execute().data
+            for r in rows or []:
+                if (r.get("email") or "").strip().lower() == low:
+                    return r
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            rows = db.table("users").select(select_cols).eq("email", low).limit(5).execute().data
+            if rows:
+                return rows[0]
+        except Exception:  # noqa: BLE001
+            pass
+        for r in _scan_users(select_cols):
+            if (r.get("email") or "").strip().lower() == low:
+                return r
+        return None
+
+    variants = _phone_variants(ident)
+    try:
+        rows = db.table("users").select(select_cols).in_("phone", variants).limit(10).execute().data
+        if rows:
+            target_n = norm_phone(ident)
+            for r in rows:
+                if norm_phone(r.get("phone") or "") == target_n:
+                    return r
+            return rows[0]
+    except Exception:  # noqa: BLE001
+        pass
+    target_n = norm_phone(ident)
+    if target_n and target_n[1:].isdigit():
+        for r in _scan_users(select_cols):
+            if norm_phone(r.get("phone") or "") == target_n:
+                return r
+    return None
+
+
+def _user_payload(u: dict) -> dict:
+    d = _safe_user(u)
+    d.setdefault("id", u.get("id"))
+    d.setdefault("name", u.get("name"))
+    d.setdefault("phone", u.get("phone"))
+    d.setdefault("email", u.get("email"))
+    return d
+
+
 class RegisterIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     phone: str = Field(min_length=10, max_length=16)
@@ -437,8 +737,10 @@ class RegisterIn(BaseModel):
 
 
 class LoginIn(BaseModel):
-    phone: str
-    password: str
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    identifier: Optional[str] = None
+    password: str = Field(min_length=1)
 
 
 class FcmIn(BaseModel):
@@ -465,23 +767,24 @@ def register(d: RegisterIn, request: Request, bg: BackgroundTasks):
             "name": d.name, "phone": phone, "email": d.email, "password_hash": pw_hash
         }).execute().data[0]
     if d.email:
-        link = f"{APP_URL}/verify-email?token={raw_v}"
+        link = f"{public_base_url(request)}/verify-email?token={raw_v}"
         bg.add_task(send_account_email, d.email, "Verify your Suraksha email",
                     f"Welcome to Suraksha.\n\nVerify your email: {link}\n\nIf you did not create this account, ignore this message.")
     return {"token": make_token(u["id"]),
-            "user": _safe_user(u) if "id" in u else {"id": u["id"], "name": u["name"], "phone": u["phone"]},
+            "user": _user_payload(u) if "id" in u else {"id": u["id"], "name": u["name"], "phone": u["phone"], "email": u.get("email")},
             "verification_sent": bool(d.email)}
 
 
 @app.post("/auth/login", tags=["Auth"])
 def login(d: LoginIn, request: Request):
     rate_limit(f"login:{request.client.host if request.client else 'unknown'}", 15, 300)
-    rows = db.table("users").select("*").eq("phone", norm_phone(d.phone)).limit(1).execute().data
-    if not rows or not verify_password(d.password, rows[0]["password_hash"]):
-        raise HTTPException(401, "Wrong phone or password")
-    u = rows[0]
-    return {"token": make_token(u["id"]),
-            "user": {"id": u["id"], "name": u["name"], "phone": u["phone"]}}
+    ident = (d.phone or d.email or d.identifier or "").strip()
+    if not ident:
+        raise HTTPException(400, "Enter your phone number or email")
+    u = _find_user_by_identifier(ident, "*")
+    if not u or not verify_password(d.password, u.get("password_hash")):
+        raise HTTPException(401, "Wrong phone/email or password")
+    return {"token": make_token(u["id"]), "user": _user_payload(u)}
 
 
 _USER_FIELDS = "id,name,phone,email,email_verified,phone_verified,blood_group,medical_info,emergency_notes,address,profile_photo_url,role"
@@ -570,16 +873,17 @@ def upload_profile_photo(file: UploadFile = File(...), uid: str = Depends(curren
 
 
 class ChangePasswordIn(BaseModel):
-    current_password: str = Field(min_length=1)
+    current_password: Optional[str] = ""
     new_password: str = Field(min_length=8, max_length=72)
 
 
 @app.post("/auth/change-password", tags=["Auth"])
 def change_password(d: ChangePasswordIn, uid: str = Depends(current_user)):
-    rows = db.table("users").select("password_hash").eq("id", uid).limit(1).execute().data
+    rows = db.table("users").select("phone,password_hash").eq("id", uid).limit(1).execute().data
     if not rows:
         raise HTTPException(404, "User not found")
-    if not verify_password(d.current_password, rows[0]["password_hash"]):
+    is_google_only = (rows[0].get("phone") or "").startswith("+g") and not (d.current_password or "").strip()
+    if not is_google_only and not verify_password(d.current_password or "", rows[0]["password_hash"]):
         raise HTTPException(401, "Current password is incorrect")
     new_hash = hash_password(d.new_password)
     db.table("users").update({"password_hash": new_hash}).eq("id", uid).execute()
@@ -601,69 +905,129 @@ def save_fcm(d: FcmIn, uid: str = Depends(current_user)):
 class ForgotPasswordIn(BaseModel):
     phone: Optional[str] = None
     email: Optional[str] = None
+    identifier: Optional[str] = None
+
+
+def _extract_reset_token(raw: str) -> str:
+    s = (raw or "").strip()
+    m = re.search(r"[?&#]token=([^&#\s]+)", s)
+    if m:
+        return unquote(m.group(1)).strip()
+    return s
+
+
+def _reset_expired(exp) -> bool:
+    if not exp:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt < datetime.now(timezone.utc)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 @app.post("/auth/forgot-password", tags=["Auth"])
-def forgot_password(d: ForgotPasswordIn, request: Request, bg: BackgroundTasks):
+def forgot_password(d: ForgotPasswordIn, request: Request):
     rate_limit(f"forgot:{request.client.host if request.client else 'unknown'}", 8, 300)
-    if not d.phone and not d.email:
+    ident = (d.phone or d.email or d.identifier or "").strip()
+    if not ident:
         raise HTTPException(400, "Provide your phone number or email")
-    q = db.table("users").select("id,name,email,phone")
-    if d.phone:
-        q = q.eq("phone", norm_phone(d.phone))
-    else:
-        q = q.eq("email", (d.email or "").strip())
-    rows = q.limit(1).execute().data
-    # Always return ok to avoid account enumeration
-    if not rows:
-        return {"ok": True, "message": "If an account exists, reset instructions have been sent."}
-    u = rows[0]
-    raw, hashed, exp = _make_token(1)
+    u = _find_user_by_identifier(ident, "id,name,email,phone")
+    # Always return ok=True so account existence is not enumerated.
+    if not u:
+        return {
+            "ok": True,
+            "message": "If an account exists with that phone/email, reset instructions are below.",
+            "sms_sent": False, "email_sent": False,
+            "sms_configured": sms_configured(), "delivery": "",
+        }
+    code = str(secrets.randbelow(900000) + 100000)
+    exp = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
     try:
-        db.table("users").update({"reset_token": hashed, "reset_expires": exp}).eq("id", u["id"]).execute()
-    except Exception as e:
-        print("reset token store failed (run schema migration?):", e)
-    link = f"{APP_URL}/reset-password?token={raw}"
-    msg = (f"Hi {u.get('name','')},\n\nReset your Suraksha password: {link}\n\n"
-           f"This link expires in 1 hour. If you did not request this, ignore it.")
+        db.table("users").update({"reset_token": _hash_token(code), "reset_expires": exp}).eq("id", u["id"]).execute()
+    except Exception as e:  # noqa: BLE001
+        print("reset code store failed (run schema migration?):", e)
+        raise HTTPException(503, "Password reset storage is unavailable on this server. Run schema.sql.")
+
+    link = f"{public_base_url(request)}/reset-password?token={code}"
+    email_msg = (
+        f"Hi {u.get('name') or 'there'},\n\n"
+        f"Your Suraksha password reset code is: {code}\n\n"
+        f"You can also reset directly here (valid 15 minutes): {link}\n\n"
+        f"If you did not request this, ignore this message."
+    )
+    sms_res = {"ok": False, "provider": None, "detail": "No deliverable phone on account"}
+    if is_deliverable_phone(u.get("phone")):
+        sms_res = send_sms_result(u["phone"], f"Your Suraksha password reset code is {code}. Valid for 15 minutes.")
+    email_sent = False
     if u.get("email"):
-        bg.add_task(send_account_email, u["email"], "Reset your Suraksha password", msg)
-    # SMS fallback is useful when email is unavailable
-    if u.get("phone"):
-        bg.add_task(send_sms, u["phone"], f"Suraksha password reset link (1h): {link}")
-    print(f"[password-reset] user={u['id']} link={link}")
-    return {"ok": True, "message": "If an account exists, reset instructions have been sent."}
+        email_sent = send_account_email(u["email"], "Your Suraksha password reset code", email_msg)
+
+    sms_sent = bool(sms_res.get("ok"))
+    if sms_sent and email_sent:
+        delivery = "Reset code sent by SMS and email."
+    elif sms_sent:
+        delivery = f"Reset code sent by SMS via {sms_res.get('provider')}."
+    elif email_sent:
+        delivery = "Reset code sent to your email address."
+    else:
+        delivery = sms_res.get("detail") or "SMS and email delivery are not configured on this server."
+        if not (SMTP_HOST and SMTP_FROM):
+            delivery += " (Email SMTP is also not configured.)"
+
+    resp = {
+        "ok": True,
+        "message": "Use the 6-digit code to set a new password (valid for 15 minutes).",
+        "sms_sent": sms_sent,
+        "email_sent": email_sent,
+        "sms_configured": sms_configured(),
+        "delivery": delivery,
+        "expires_in_minutes": 15,
+    }
+    if APP_ENV not in ("prod", "production") and not (sms_sent or email_sent):
+        resp["dev_code"] = code
+    print(f"[password-reset] user={u['id']} sms_sent={sms_sent} email_sent={email_sent}")
+    return resp
 
 
 class ResetPasswordIn(BaseModel):
-    token: str = Field(min_length=10)
+    token: str = Field(min_length=4, max_length=512)
     new_password: str = Field(min_length=8, max_length=72)
+    phone: Optional[str] = None
+    email: Optional[str] = None
 
 
 @app.post("/auth/reset-password", tags=["Auth"])
-def reset_password(d: ResetPasswordIn):
-    hashed = _hash_token(d.token)
+def reset_password(d: ResetPasswordIn, request: Request):
+    rate_limit(f"resetpw:{request.client.host if request.client else 'unknown'}", 15, 300)
+    clean_token = _extract_reset_token(d.token)
+    hashed = _hash_token(clean_token)
     try:
-        rows = db.table("users").select("id,reset_expires").eq("reset_token", hashed).limit(1).execute().data
+        rows = db.table("users").select("id,phone,email,reset_expires").eq("reset_token", hashed).limit(5).execute().data
     except Exception:
         raise HTTPException(503, "Password reset is not configured on this server yet. Run schema.sql.")
+    ident = (d.phone or d.email or "").strip()
+    if ident and rows:
+        target_email = ident.lower() if "@" in ident else None
+        target_phone = norm_phone(ident) if "@" not in ident else None
+        matched = [
+            r for r in rows
+            if (target_email and (r.get("email") or "").strip().lower() == target_email)
+            or (target_phone and norm_phone(r.get("phone") or "") == target_phone)
+        ]
+        rows = matched
     if not rows:
-        raise HTTPException(400, "Invalid or expired reset link")
+        raise HTTPException(400, "Invalid or expired reset code / link. Please request a new code.")
     u = rows[0]
-    exp = u.get("reset_expires")
-    if exp:
-        try:
-            if datetime.fromisoformat(str(exp).replace("Z", "+00:00")) < datetime.now(timezone.utc):
-                raise HTTPException(400, "Reset link has expired")
-        except HTTPException:
-            raise
-        except Exception:
-            pass
+    if _reset_expired(u.get("reset_expires")):
+        raise HTTPException(400, "Reset code has expired. Please request a new code.")
     db.table("users").update({
         "password_hash": hash_password(d.new_password),
         "reset_token": None, "reset_expires": None,
     }).eq("id", u["id"]).execute()
-    return {"ok": True, "message": "Password updated. Please sign in."}
+    return {"ok": True, "message": "Password updated. Please sign in with your new password."}
 
 
 class VerifyEmailIn(BaseModel):
@@ -696,7 +1060,7 @@ def verify_email(d: VerifyEmailIn):
 
 
 @app.post("/auth/resend-verification", tags=["Auth"])
-def resend_verification(bg: BackgroundTasks, uid: str = Depends(current_user)):
+def resend_verification(request: Request, bg: BackgroundTasks, uid: str = Depends(current_user)):
     rows = db.table("users").select("id,name,email,email_verified").eq("id", uid).limit(1).execute().data
     if not rows:
         raise HTTPException(404, "User not found")
@@ -710,7 +1074,7 @@ def resend_verification(bg: BackgroundTasks, uid: str = Depends(current_user)):
         db.table("users").update({"verification_token": hashed, "verification_expires": exp}).eq("id", uid).execute()
     except Exception:
         raise HTTPException(503, "Email verification is not configured on this server yet. Run schema.sql.")
-    link = f"{APP_URL}/verify-email?token={raw}"
+    link = f"{public_base_url(request)}/verify-email?token={raw}"
     bg.add_task(send_account_email, u["email"], "Verify your Suraksha email",
                 f"Hi {u.get('name','')},\n\nVerify your email: {link}")
     return {"ok": True, "message": "Verification email sent."}
@@ -718,34 +1082,76 @@ def resend_verification(bg: BackgroundTasks, uid: str = Depends(current_user)):
 
 class OTPRequestIn(BaseModel):
     phone: str = Field(min_length=10, max_length=16)
+    email: Optional[str] = Field(None, max_length=160)
 
 
 @app.post("/auth/otp/request", tags=["Auth"])
-def otp_request(d: OTPRequestIn, request: Request, bg: BackgroundTasks):
+def otp_request(d: OTPRequestIn, request: Request):
     rate_limit(f"otp:{request.client.host if request.client else 'unknown'}", 8, 300)
     phone = norm_phone(d.phone)
-    if not phone:
-        raise HTTPException(400, "Enter a valid phone number")
+    if not is_deliverable_phone(d.phone):
+        raise HTTPException(400, "Enter a valid 10-digit mobile number with country code if outside India")
+    supplied_email = (d.email or "").strip().lower()
+    if supplied_email and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", supplied_email):
+        raise HTTPException(400, "Enter a valid email address")
     code = str(secrets.randbelow(900000) + 100000)
     hashed = _hash_token(code)
     expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
-    rows = db.table("users").select("id").eq("phone", phone).limit(1).execute().data
+    existing = _find_user_by_identifier(phone, "id,email")
     try:
-        if rows:
-            db.table("users").update({"otp_hash": hashed, "otp_expires": expires, "otp_attempts": 0}).eq("id", rows[0]["id"]).execute()
+        if existing:
+            db.table("users").update({"otp_hash": hashed, "otp_expires": expires, "otp_attempts": 0}).eq("id", existing["id"]).execute()
         else:
-            # Pre-create a minimal user record for OTP login/signup (password is random/unused until set)
             placeholder_pw = hash_password(secrets.token_urlsafe(24))
             db.table("users").insert({
                 "name": "Suraksha User", "phone": phone, "password_hash": placeholder_pw,
                 "otp_hash": hashed, "otp_expires": expires, "otp_attempts": 0, "phone_verified": False,
             }).execute()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print("otp store failed (run schema migration?):", e)
         raise HTTPException(503, "Phone OTP is not configured on this server yet. Run schema.sql.")
-    bg.add_task(send_sms, phone, f"Your Suraksha verification code is {code}. It expires in 10 minutes.")
-    print(f"[OTP] phone={phone} code={code}")  # dev fallback when SMS not configured
-    return {"ok": True, "message": "If the number is valid, an OTP has been sent."}
+
+    sms_res = send_sms_result(phone, f"Your Suraksha verification code is {code}. It expires in 10 minutes.")
+    sms_sent = bool(sms_res.get("ok"))
+
+    # Email fallback: existing accounts may only receive the code at the email
+    # already on file (never an arbitrary caller-supplied address, which would
+    # let someone take over another person's phone account). New accounts may
+    # provide an email for delivery.
+    email_to = ((existing or {}).get("email") or "").strip().lower() if existing else supplied_email
+    email_sent = False
+    if email_to:
+        email_sent = send_account_email(
+            email_to,
+            "Your Suraksha verification code",
+            f"Hi,\n\nYour Suraksha verification code is: {code}\n\n"
+            f"It expires in 10 minutes. If you did not request this, ignore this message.",
+        )
+
+    print(f"[OTP] phone={phone} sms_sent={sms_sent} email_sent={email_sent}")
+    if sms_sent and email_sent:
+        message = "Verification code sent by SMS and email."
+    elif sms_sent:
+        message = f"Verification code sent by SMS via {sms_res.get('provider')}."
+    elif email_sent:
+        message = "Verification code sent to your email address."
+    else:
+        message = "SMS could not be delivered. " + (sms_res.get("detail") or "Configure an SMS gateway on the server.")
+        if not (SMTP_HOST and SMTP_FROM):
+            message += " Email SMTP is also not configured on the server."
+    resp = {
+        "ok": True,
+        "message": message,
+        "sms_sent": sms_sent,
+        "email_sent": email_sent,
+        "sms_configured": sms_configured(),
+        "email_configured": bool(SMTP_HOST and SMTP_FROM),
+        "sms_provider": sms_res.get("provider"),
+        "delivery": sms_res.get("detail", ""),
+    }
+    if APP_ENV not in ("prod", "production") and not (sms_sent or email_sent):
+        resp["dev_code"] = code
+    return resp
 
 
 class OTPVerifyIn(BaseModel):
@@ -757,10 +1163,12 @@ class OTPVerifyIn(BaseModel):
 @app.post("/auth/otp/verify", tags=["Auth"])
 def otp_verify(d: OTPVerifyIn):
     phone = norm_phone(d.phone)
-    rows = db.table("users").select("*").eq("phone", phone).limit(1).execute().data
+    found = _find_user_by_identifier(d.phone, "*")
+    rows = [found] if found else []
     if not rows:
         raise HTTPException(400, "Invalid code or phone number")
     u = rows[0]
+    phone = u.get("phone") or phone
     attempts = int(u.get("otp_attempts") or 0)
     if attempts >= 5:
         raise HTTPException(429, "Too many attempts. Request a new code.")
@@ -794,52 +1202,112 @@ def otp_verify(d: OTPVerifyIn):
 
 
 class GoogleAuthIn(BaseModel):
-    id_token: str = Field(min_length=20)
+    id_token: Optional[str] = ""
+    credential: Optional[str] = None  # Google Identity Services uses "credential"
+    access_token: Optional[str] = None
     name: Optional[str] = None
+
+
+def allowed_google_client_ids() -> set[str]:
+    keys = (
+        "GOOGLE_CLIENT_ID", "GOOGLE_WEB_CLIENT_ID", "GOOGLE_ANDROID_CLIENT_ID",
+        "GOOGLE_IOS_CLIENT_ID", "EXPO_PUBLIC_GOOGLE_CLIENT_ID",
+    )
+    return {os.getenv(k, "").strip() for k in keys if os.getenv(k, "").strip()}
+
+
+@app.get("/auth/google/config", tags=["Auth"])
+def google_auth_config(request: Request):
+    """Public setup diagnostics for the app's Google Sign-In screen (no secrets)."""
+    return {
+        "client_id_configured": bool(allowed_google_client_ids()),
+        "callback_url": f"{public_base_url(request)}/auth/google/callback",
+        "allowed_return_urls": [
+            u.strip().rstrip("/")
+            for u in (os.getenv("ALLOWED_GOOGLE_RETURN_URLS") or "").split(",")
+            if u.strip()
+        ],
+    }
+
+
+def _verify_google_identity(d: GoogleAuthIn) -> dict:
+    expected = allowed_google_client_ids()
+    id_token = (d.id_token or d.credential or "").strip()
+    try:
+        if id_token:
+            r = httpx.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": id_token}, timeout=12)
+            if r.status_code != 200:
+                raise HTTPException(401, "Invalid or expired Google sign-in token. Please try again.")
+            info = r.json()
+            iss = str(info.get("iss") or "")
+            if iss and iss not in ("accounts.google.com", "https://accounts.google.com"):
+                raise HTTPException(401, "Google sign-in token came from an unexpected issuer.")
+            aud = info.get("aud") or ""
+            azp = info.get("azp") or ""
+            if expected and aud not in expected and azp not in expected:
+                raise HTTPException(
+                    401,
+                    "This Google OAuth Client ID is not allowed on the backend. "
+                    "Set GOOGLE_CLIENT_ID on the backend to the same Web OAuth client ID used by the app.",
+                )
+            if not expected:
+                print("[google] GOOGLE_CLIENT_ID is not set on the backend; "
+                      "accepting any Google-issued audience (set it to restrict sign-in to your OAuth client).")
+            return info
+        if d.access_token:
+            r = httpx.get(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {d.access_token}"},
+                timeout=12,
+            )
+            if r.status_code != 200:
+                raise HTTPException(401, "Invalid Google access token. Please try again.")
+            info = r.json()
+            if expected:
+                tr = httpx.get("https://oauth2.googleapis.com/tokeninfo", params={"access_token": d.access_token}, timeout=10)
+                aud = (tr.json() or {}).get("aud") if tr.status_code == 200 else ""
+                if aud and aud not in expected:
+                    raise HTTPException(401, "Google token audience does not match this app.")
+            return info
+        raise HTTPException(400, "Missing Google ID token")
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        print("Google verify error:", e)
+        raise HTTPException(502, "Could not reach Google to verify sign-in. Check internet and try again.")
 
 
 @app.post("/auth/google", tags=["Auth"])
 def google_auth(d: GoogleAuthIn):
-    """Verifies a Google ID token (tokeninfo) and signs in/up the user."""
-    try:
-        r = httpx.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": d.id_token}, timeout=12)
-        if r.status_code != 200:
-            raise HTTPException(401, "Invalid Google sign-in token")
-        info = r.json()
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(502, "Could not verify Google sign-in")
-    aud = info.get("aud") or ""
-    expected = os.getenv("GOOGLE_CLIENT_ID", "")
-    if expected and aud != expected:
-        raise HTTPException(401, "Google token is not valid for this app")
+    """Verifies a Google ID token (or access token) and signs in/up the user."""
+    info = _verify_google_identity(d)
     email = (info.get("email") or "").strip().lower() or None
     google_id = info.get("sub")
     name = (d.name or info.get("name") or (email.split("@")[0] if email else "Google User")).strip()[:80]
     if not google_id and not email:
         raise HTTPException(400, "Google account information is incomplete")
-    # Find existing by google_id or email
     u = None
     if google_id:
         try:
             rows = db.table("users").select("*").eq("google_id", google_id).limit(1).execute().data
-            if rows: u = rows[0]
-        except Exception:
+            if rows:
+                u = rows[0]
+        except Exception:  # noqa: BLE001
             pass
     if not u and email:
-        rows = db.table("users").select("*").eq("email", email).limit(1).execute().data
-        if rows: u = rows[0]
+        u = _find_user_by_identifier(email, "*")
     if not u:
-        # Create account; phone is required in schema - use placeholder unique value
         placeholder_phone = f"+g{str(google_id or uuid.uuid4().hex)[:14]}"
         pw_hash = hash_password(secrets.token_urlsafe(24))
-        payload = {"name": name, "phone": placeholder_phone, "email": email, "password_hash": pw_hash, "email_verified": bool(info.get("email_verified"))}
+        payload = {
+            "name": name, "phone": placeholder_phone, "email": email,
+            "password_hash": pw_hash, "email_verified": bool(info.get("email_verified", True)),
+        }
         if google_id:
             payload["google_id"] = google_id
         try:
             u = db.table("users").insert(payload).execute().data[0]
-        except Exception:
+        except Exception:  # noqa: BLE001
             payload.pop("google_id", None)
             u = db.table("users").insert(payload).execute().data[0]
     else:
@@ -851,12 +1319,83 @@ def google_auth(d: GoogleAuthIn):
         if patch:
             try:
                 db.table("users").update(patch).eq("id", u["id"]).execute()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
     rows = db.table("users").select(_USER_FIELDS).eq("id", u["id"]).limit(1).execute().data
     if not rows:
         rows = db.table("users").select("id,name,phone,email").eq("id", u["id"]).limit(1).execute().data
-    return {"token": make_token(u["id"]), "user": _safe_user(rows[0]) if rows else {"id": u["id"], "name": name, "email": email}}
+    return {"token": make_token(u["id"]), "user": _user_payload(rows[0]) if rows else {"id": u["id"], "name": name, "phone": "", "email": email}}
+
+
+def _safe_return_to(state_raw: str, request: Request) -> str:
+    """Decodes state JSON {'r': return_to} and restricts to safe app/web destinations."""
+    default_web = public_base_url(request)
+    candidate = ""
+    try:
+        raw = (state_raw or "").strip()
+        if raw:
+            pad = "=" * (-len(raw) % 4)
+            obj = json.loads(base64.urlsafe_b64decode(raw + pad).decode("utf-8"))
+            if isinstance(obj, dict):
+                candidate = str(obj.get("r") or "").strip()
+    except Exception:  # noqa: BLE001
+        candidate = ""
+    if candidate.startswith("suraksha://") or candidate.startswith("exp://"):
+        return candidate
+    if candidate.startswith("http://localhost") or candidate.startswith("http://127.0.0.1") or candidate.startswith("https://localhost"):
+        return candidate
+    if candidate.startswith("http://192.168.") or candidate.startswith("http://10."):
+        return candidate
+    # Same-origin web app or explicitly allowlisted web origins only — never send
+    # an id_token fragment to an arbitrary https:// domain (open-redirect leak).
+    allowed_hosts = {
+        (os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/"),
+        (BASE_URL or "").strip().rstrip("/"),
+        public_base_url(request),
+        public_app_url(request),
+    }
+    for extra in (os.getenv("ALLOWED_GOOGLE_RETURN_URLS") or "").split(","):
+        if extra.strip():
+            allowed_hosts.add(extra.strip().rstrip("/"))
+    for allowed in allowed_hosts:
+        if allowed and (candidate == allowed or candidate.startswith(allowed + "/")):
+            return candidate
+    return default_web
+
+
+@app.api_route("/auth/google/callback", methods=["GET", "POST"], response_class=HTMLResponse, include_in_schema=False)
+async def google_oauth_callback(request: Request):
+    """OAuth redirect bridge: receives Google's form_post id_token (or query error)
+
+    and hands it back to the app via a 302 to `returnUrl#id_token=...`.
+    A real HTTP redirect (rather than JS window.location) is required for
+    Chrome Custom Tabs / ASWebAuthenticationSession to return to exp:// or
+    suraksha:// deep links reliably. The token travels in the URL fragment,
+    which browsers never send to a server, and only goes to safe destinations.
+    """
+    if request.method == "POST":
+        form = await request.form()
+        id_token = str(form.get("id_token") or "")
+        state_raw = str(form.get("state") or "")
+        err = str(form.get("error") or "")
+    else:
+        qp = request.query_params
+        id_token = qp.get("id_token", "")
+        state_raw = qp.get("state", "")
+        err = qp.get("error", "")
+
+    target = _safe_return_to(state_raw, request)
+    base_target = target.split("#", 1)[0]
+    if err or not id_token:
+        dest = f"{base_target}#{urlencode({'google_error': err or 'missing_id_token'})}"
+    else:
+        dest = f"{base_target}#{urlencode({'id_token': id_token})}"
+
+    return RedirectResponse(
+        url=dest,
+        status_code=302,
+        headers={"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"},
+    )
 
 
 # --------------------------------------------------------------------------
@@ -985,10 +1524,11 @@ def get_own_alert(alert_id: str, uid: str) -> dict:
 
 
 @app.post("/sos/start", tags=["SOS"])
-def start_sos(d: SOSStart, bg: BackgroundTasks, uid: str = Depends(current_user)):
+def start_sos(d: SOSStart, request: Request, uid: str = Depends(current_user)):
     user = db.table("users").select("name").eq("id", uid).limit(1).execute().data[0]
     contacts = db.table("emergency_contacts").select("name,phone").eq("user_id", uid) \
                  .execute().data
+    base = public_base_url(request)
 
     # If an alert is already active (e.g. double trigger), reuse it
     active = db.table("sos_alerts").select("*").eq("user_id", uid).eq("status", "active") \
@@ -998,8 +1538,8 @@ def start_sos(d: SOSStart, bg: BackgroundTasks, uid: str = Depends(current_user)
         started = datetime.fromisoformat(a["started_at"].replace("Z", "+00:00"))
         if datetime.now(timezone.utc) - started < timedelta(hours=2):
             return {"alert_id": a["id"], "track_token": a["track_token"],
-                    "track_link": f"{BASE_URL}/track/{a['track_token']}",
-                    "contacts": contacts, "already_active": True}
+                    "track_link": f"{base}/track/{a['track_token']}",
+                    "contacts": contacts, "already_active": True, "notify": None}
         db.table("sos_alerts").update({"status": "resolved", "ended_at": now_iso()}) \
           .eq("id", a["id"]).execute()  # close stale alert
 
@@ -1011,10 +1551,11 @@ def start_sos(d: SOSStart, bg: BackgroundTasks, uid: str = Depends(current_user)
     db.table("location_history").insert(
         {"alert_id": alert["id"], "lat": d.lat, "lng": d.lng}).execute()
 
-    link = f"{BASE_URL}/track/{token}"
-    bg.add_task(notify_contacts, user["name"], contacts, link, d.lat, d.lng, alert["id"])
+    link = f"{base}/track/{token}"
+    notify_summary = notify_contacts(user["name"], contacts, link, d.lat, d.lng, alert["id"])
     return {"alert_id": alert["id"], "track_token": token, "track_link": link,
-            "contacts": contacts, "already_active": False}
+            "contacts": contacts, "already_active": False, "notify": notify_summary,
+            "sms_sent": notify_summary["sms_sent"], "push_sent": notify_summary["push_sent"]}
 
 
 @app.post("/sos/{alert_id}/location", tags=["SOS"])
@@ -1029,7 +1570,7 @@ def update_location(alert_id: str, d: Loc, uid: str = Depends(current_user)):
 
 
 @app.post("/sos/{alert_id}/resolve", tags=["SOS"])
-def resolve_sos(alert_id: str, bg: BackgroundTasks, uid: str = Depends(current_user)):
+def resolve_sos(alert_id: str, uid: str = Depends(current_user)):
     a = get_own_alert(alert_id, uid)
     if a["status"] == "resolved":
         return {"ok": True}
@@ -1038,12 +1579,12 @@ def resolve_sos(alert_id: str, bg: BackgroundTasks, uid: str = Depends(current_u
     user = db.table("users").select("name").eq("id", uid).limit(1).execute().data[0]
     contacts = db.table("emergency_contacts").select("name,phone").eq("user_id", uid) \
                  .execute().data
-    bg.add_task(notify_safe, user["name"], contacts, alert_id)
-    return {"ok": True}
+    summary = notify_safe(user["name"], contacts, alert_id)
+    return {"ok": True, "notify": summary}
 
 
 @app.get("/sos/active", tags=["SOS"])
-def active_alert(uid: str = Depends(current_user)):
+def active_alert(request: Request, uid: str = Depends(current_user)):
     rows = db.table("sos_alerts").select(
         "id,trigger_type,status,track_token,lat,lng,started_at,ended_at"
     ).eq("user_id", uid).eq("status", "active") \
@@ -1051,7 +1592,7 @@ def active_alert(uid: str = Depends(current_user)):
     if not rows:
         return {"active": None}
     a = rows[0]
-    a["track_link"] = f"{BASE_URL}/track/{a['track_token']}"
+    a["track_link"] = f"{public_base_url(request)}/track/{a['track_token']}"
     # The app restores the alert after a restart and shows who was notified.
     a["contacts"] = db.table("emergency_contacts").select("name,phone,relation") \
                        .eq("user_id", uid).execute().data
@@ -1065,14 +1606,14 @@ def sos_history(uid: str = Depends(current_user)):
 
 
 @app.get("/sos/{alert_id}", tags=["SOS"])
-def sos_detail(alert_id: str, uid: str = Depends(current_user)):
+def sos_detail(alert_id: str, request: Request, uid: str = Depends(current_user)):
     """Alert plus the location trail - used by the in-app timeline and map."""
     a = get_own_alert(alert_id, uid)
     trail = db.table("location_history").select("lat,lng,ts").eq("alert_id", alert_id) \
               .order("ts", desc=True).limit(200).execute().data
     contacts = db.table("emergency_contacts").select("name,phone,relation") \
                  .eq("user_id", uid).execute().data
-    a["track_link"] = f"{BASE_URL}/track/{a['track_token']}"
+    a["track_link"] = f"{public_base_url(request)}/track/{a['track_token']}"
     a["trail"] = list(reversed(trail))
     a["contacts"] = contacts
     return a
@@ -1163,12 +1704,12 @@ def list_incidents(uid: str = Depends(current_user)):
 # --------------------------------------------------------------------------
 EMERGENCY_NUMBERS = {"all_in_one": "112", "police": "100", "ambulance": "108",
                      "women_helpline": "1091", "fire": "101"}
-# OSM amenity/tag mapping (primary)
+# OSM amenity/tag mapping (kept for reference; matching below uses strict tags)
 AMENITY = {
     "police": "police",
     "hospital": "hospital",
     "pharmacy": "pharmacy",
-    "womens_help": "social_facility",  # best-effort; Nominatim fallback helps
+    "womens_help": "social_facility",
     "safe_place": "public_building",
 }
 GOOGLE_TYPE = {
@@ -1203,26 +1744,196 @@ def emergency_numbers():
     return {"numbers": EMERGENCY_NUMBERS}
 
 
-def _overpass_places(place_type: str, lat: float, lng: float, radius: int):
-    """Queries the OpenStreetMap Overpass mirrors (free, no key)."""
-    am = AMENITY.get(place_type, place_type)
-    # Special handling for women's help centers and safe public places (best-effort OSM tags)
+_WOMEN_NAME_RX = re.compile(
+    r"(women'?s?|mahila|nari|naari|lady|ladies|sakhi|saheli|shakti|balika|"
+    r"crisis cent|shelter|survivor|domestic violence|abuse help|rape crisis)",
+    re.I,
+)
+_WOMEN_HELP_NAME_RX = re.compile(
+    r"(women|mahila|nari|naari|shelter|survivor|crisis|rub|helpline|protection|support cent)",
+    re.I,
+)
+_RETAIL_OR_NONHELP_NAME_RX = re.compile(
+    r"(wear|clothing|garment|saree|sari|boutique|fashion|tailor|salon|parlou?r|beauty|"
+    r"cosmetic|spa|gym|fitness|yoga|shop|store|mart|bazaar|mall|jewell|jewelry|"
+    r"lingerie|underwear|textile|dress|lehenga|footwear|shoe|handloom emporium)",
+    re.I,
+)
+_NONHELP_AMENITIES = {
+    "restaurant", "cafe", "fast_food", "bar", "pub", "food_court", "clinic",
+    "pharmacy", "bank", "atm", "cinema", "theatre", "nightclub", "casino",
+}
+_NONHELP_LEISURE = {"fitness_centre", "sports_centre", "dance", "swimming_pool", "stadium"}
+# OSM sometimes maps traffic signs / barriers / restricted-entry notices with
+# amenity=police. Those are not places a person can go to for help.
+_NON_PLACE_NAME_RX = re.compile(
+    r"(no.?entry|forbidden|restricted|foreigners|check ?post|checkpoint|"
+    r"barrier|gate \d+|gate no|toll ?plaza|toll ?gate|speed limit|cctv|"
+    r"one way|do not enter|traffic sign|road blocked|prohibited)",
+    re.I,
+)
+_REAL_POLICE_NAME_RX = re.compile(
+    r"(police station|police post|police headquarters|police hq|thana|chowki)", re.I
+)
+_POLICE_NAME_RX = re.compile(r"(police|thana|chowki|dcp|law enforcement)", re.I)
+_POLICE_NON_HELP_RX = re.compile(
+    r"(residence|quarters|housing|mess|canteen|club|prepaid|auto service|auto rickshaw|parking)", re.I
+)
+_DEFAULT_PLACE_NAMES = {
+    "police": "Police station",
+    "hospital": "Hospital",
+    "pharmacy": "Pharmacy",
+    "womens_help": "Women's help / protection centre",
+    "safe_place": "Public safe place",
+}
+
+
+def _has_women_tag_or_name(name: str, tags: dict) -> bool:
+    for_for = str(tags.get("social_facility:for") or tags.get("for") or "")
+    if re.search(r"woman|women|female", for_for, re.I):
+        return True
+    if str(tags.get("female") or "").lower() in ("yes", "only") and "social_facility" in str(tags.get("amenity") or tags.get("social_facility") or ""):
+        return True
+    return bool(_WOMEN_NAME_RX.search(name or ""))
+
+
+def _osm_item_matches(place_type: str, tags: dict) -> bool:
+    """Strictly verifies an OSM element's tags for the requested category.
+
+    Prevents false suggestions like 'Women's Wear' clothing shops appearing as
+    women's help centres.
+    """
+    if not isinstance(tags, dict):
+        return False
+    amenity = tags.get("amenity") or ""
+    shop = tags.get("shop") or ""
+    name = tags.get("name") or tags.get("brand") or ""
+    if _NON_PLACE_NAME_RX.search(name or "") and not (
+        place_type == "police" and _REAL_POLICE_NAME_RX.search(name or "")
+    ):
+        return False
+
+    if place_type == "police":
+        if amenity != "police" or shop:
+            return False
+        # OSM has many non-station nodes tagged amenity=police (auto services,
+        # residences, booths). Only show genuinely police-named help places.
+        if name and (not _POLICE_NAME_RX.search(name) or _POLICE_NON_HELP_RX.search(name)):
+            return False
+        return True
+    if place_type == "hospital":
+        return amenity == "hospital" or tags.get("healthcare") == "hospital"
+    if place_type == "pharmacy":
+        return amenity == "pharmacy" or shop in ("chemist", "drugstore")
+    if place_type == "safe_place":
+        # Only places that are plausibly public/official and safer to enter.
+        return amenity in ("library", "community_centre", "townhall", "civic_centre", "police") and shop == ""
+
     if place_type == "womens_help":
-        q = (f'[out:json][timeout:20];('
-             f'node["social_facility:for"~"woman|women"](around:{radius},{lat},{lng});'
-             f'way["social_facility:for"~"woman|women"](around:{radius},{lat},{lng});'
-             f'node["name"~"[Ww]omen"](around:{radius},{lat},{lng});'
-             f'way["name"~"[Ww]omen"](around:{radius},{lat},{lng}););out center 25;')
+        # Never suggest shops, restaurants, salons, gyms, etc. as women's help.
+        if shop or amenity in _NONHELP_AMENITIES or tags.get("leisure") in _NONHELP_LEISURE:
+            return False
+        if tags.get("healthcare") and amenity != "social_facility":
+            return False
+        if _RETAIL_OR_NONHELP_NAME_RX.search(name) and not re.search(r"(shelter|rescue|protection|help ?cent|helpline)", name, re.I):
+            return False
+        if not _has_women_tag_or_name(name, tags):
+            return False
+        social_ctx = (
+            amenity in ("social_facility", "social_centre", "community_centre", "shelter")
+            or bool(tags.get("social_facility"))
+            or tags.get("office") in ("ngo", "charity", "association", "government")
+            or bool(tags.get("social_facility:for"))
+            or str(tags.get("charity") or "").lower() == "yes"
+        )
+        explicit_women_org = bool(re.search(
+            r"(women|mahila|nari|naari).*(help|support|shelter|centre|center|cell|commission|ashram|home|rescue|protect|welfare|helpline|counsel|one stop|sakhi)|"
+            r"(help|shelter|protect|support|helpline|counsel|one stop).*(women|mahila|nari)",
+            name, re.I,
+        ))
+        return (social_ctx and explicit_women_org) or explicit_women_org
+    return False
+
+
+_GOOGLE_REJECT_TYPES_FOR_WOMEN = {
+    "clothing_store", "shoe_store", "jewelry_store", "shopping_mall", "store",
+    "supermarket", "department_store", "convenience_store", "beauty_salon",
+    "hair_care", "spa", "gym", "health", "restaurant", "cafe", "bar",
+    "meal_takeaway", "bakery", "movie_theater", "tourist_attraction",
+}
+
+
+def _google_place_matches(place_type: str, result_types, name: str) -> bool:
+    types = set(result_types or [])
+    name = name or ""
+    if _NON_PLACE_NAME_RX.search(name) and not (
+        place_type == "police" and _REAL_POLICE_NAME_RX.search(name)
+    ):
+        return False
+    if place_type == "police":
+        return "police" in types
+    if place_type == "hospital":
+        return "hospital" in types
+    if place_type == "pharmacy":
+        return "pharmacy" in types
+    if place_type == "safe_place":
+        # Only clearly public / official places. Avoid generic POIs that can be unsafe.
+        allowed = {"library", "city_hall", "local_government_office", "transit_station", "train_station", "bus_station"}
+        if bool(types & allowed):
+            return True
+        if bool(types & {"point_of_interest", "establishment"}) and bool(
+            re.search(r"(community cent(er|re)|public library|town hall|civic cent(er|re)|police station|government office)", name, re.I)
+        ):
+            return not bool(types & _GOOGLE_REJECT_TYPES_FOR_WOMEN)
+        return False
+    if place_type == "womens_help":
+        if types & _GOOGLE_REJECT_TYPES_FOR_WOMEN and "police" not in types and "local_government_office" not in types:
+            return False
+        if _RETAIL_OR_NONHELP_NAME_RX.search(name) and not re.search(r"(shelter|rescue|protection|helpline)", name, re.I):
+            return False
+        if not _has_women_tag_or_name(name, {}):
+            return False
+        # Require an actual help/support/protection context to avoid false matches like "Women's College/Store".
+        return bool(re.search(
+            r"(help|support|shelter|protection|cell|commission|helpline|counsel|crisis|one stop|sakhi|shakti|welfare|ngo|rescue)",
+            name, re.I,
+        )) or bool(types & {"local_government_office", "city_hall", "police"})
+    return False
+
+
+def _overpass_query(place_type: str, radius: int, lat: float, lng: float) -> str:
+    around = f"(around:{radius},{lat},{lng})"
+    parts = []
+    if place_type == "police":
+        sel = '["amenity"="police"]'
+        parts = [f"node{sel}{around};", f"way{sel}{around};"]
+    elif place_type == "hospital":
+        parts = [
+            f'node["amenity"="hospital"]{around};', f'way["amenity"="hospital"]{around};',
+            f'node["healthcare"="hospital"]{around};', f'way["healthcare"="hospital"]{around};',
+        ]
+    elif place_type == "pharmacy":
+        parts = [f'node["amenity"="pharmacy"]{around};', f'way["amenity"="pharmacy"]{around};']
     elif place_type == "safe_place":
-        q = (f'[out:json][timeout:20];('
-             f'node["amenity"~"library|community_centre|townhall|police"](around:{radius},{lat},{lng});'
-             f'way["amenity"~"library|community_centre|townhall|police"](around:{radius},{lat},{lng});'
-             f'node["shop"="mall"](around:{radius},{lat},{lng});'
-             f'way["shop"="mall"](around:{radius},{lat},{lng}););out center 25;')
-    else:
-        q = (f'[out:json][timeout:20];('
-             f'node["amenity"="{am}"](around:{radius},{lat},{lng});'
-             f'way["amenity"="{am}"](around:{radius},{lat},{lng}););out center 20;')
+        sel = '["amenity"~"library|community_centre|townhall|civic_centre|police"]'
+        parts = [f"node{sel}{around};", f"way{sel}{around};"]
+    else:  # womens_help: tag-filtered, never a bare name~"women" match
+        wname = "women|mahila|nari|naari|shelter|sakhi|saheli|shakti"
+        parts = [
+            f'node["social_facility:for"~"woman|women|female",i]{around};',
+            f'way["social_facility:for"~"woman|women|female",i]{around};',
+            f'node["amenity"~"social_facility|social_centre"]["name"~"{wname}",i]{around};',
+            f'way["amenity"~"social_facility|social_centre"]["name"~"{wname}",i]{around};',
+            f'node["office"~"ngo|charity|association"]["name"~"{wname}",i]{around};',
+            f'way["office"~"ngo|charity|association"]["name"~"{wname}",i]{around};',
+            f'node["amenity"~"shelter"]["name"~"women|mahila|nari",i]{around};',
+        ]
+    return f"[out:json][timeout:20];({''.join(parts)});out center 30;"
+
+
+def _overpass_places(place_type: str, lat: float, lng: float, radius: int):
+    """Queries Overpass mirrors and returns only tag-verified places within radius."""
+    q = _overpass_query(place_type, radius, lat, lng)
     last_err = "unknown"
     for url in OVERPASS_URLS:
         try:
@@ -1232,22 +1943,31 @@ def _overpass_places(place_type: str, lat: float, lng: float, radius: int):
                 continue
             places = []
             for el in r.json().get("elements", []):
-                plat = el.get("lat") or el.get("center", {}).get("lat")
-                plng = el.get("lon") or el.get("center", {}).get("lon")
-                if plat is None:
+                center = el.get("center") or {}
+                plat = el.get("lat") if el.get("lat") is not None else center.get("lat")
+                plng = el.get("lon") if el.get("lon") is not None else center.get("lon")
+                if plat is None or plng is None:
                     continue
-                tags = el.get("tags", {})
-                default_name = {
-                    "police": "Police Station", "hospital": "Hospital",
-                    "pharmacy": "Pharmacy", "womens_help": "Women's Help Center",
-                    "safe_place": "Safe Public Place",
-                }.get(place_type, place_type.title())
+                tags = el.get("tags") or {}
+                if not _osm_item_matches(place_type, tags):
+                    continue
+                plat, plng = float(plat), float(plng)
+                dist = round(haversine_m(lat, lng, plat, plng))
+                if dist > radius:
+                    continue
+                addr = tags.get("addr:full") or " ".join(
+                    x for x in (tags.get("addr:housenumber"), tags.get("addr:street"), tags.get("addr:suburb")) if x
+                ) or None
+                name = (tags.get("name") or tags.get("operator") or _DEFAULT_PLACE_NAMES[place_type]).strip()
                 places.append({
-                    "name": tags.get("name", default_name),
+                    "name": name,
                     "lat": plat, "lng": plng,
-                    "address": tags.get("addr:full") or tags.get("addr:street"),
-                    "phone": tags.get("phone") or tags.get("contact:phone"),
-                    "distance_m": round(haversine_m(lat, lng, plat, plng)),
+                    "address": addr or _DEFAULT_PLACE_NAMES[place_type],
+                    "phone": tags.get("phone") or tags.get("contact:phone") or None,
+                    "distance_m": dist,
+                    "category": place_type,
+                    "source": "openstreetmap",
+                    "maps_url": f"https://www.google.com/maps/search/?api=1&query={plat},{plng}",
                 })
             return places, None
         except Exception as e:  # noqa: BLE001
@@ -1256,14 +1976,14 @@ def _overpass_places(place_type: str, lat: float, lng: float, radius: int):
 
 
 def _nominatim_places(place_type: str, lat: float, lng: float, radius: int):
-    """Fallback: OpenStreetMap Nominatim search (also key-free)."""
+    """Fallback: OpenStreetMap Nominatim search (also key-free), strictly filtered."""
     label = NOMINATIM_QUERY.get(place_type, place_type.replace("_", " "))
     delta = radius / 111320.0  # degrees for the requested radius
     try:
         r = httpx.get(
             NOMINATIM_URL,
             params={
-                "format": "jsonv2", "q": label, "limit": 20,
+                "format": "jsonv2", "q": label, "limit": 25,
                 "viewbox": f"{lng - delta},{lat + delta},{lng + delta},{lat - delta}",
                 "bounded": 1, "extratags": 1, "addressdetails": 1,
             },
@@ -1278,18 +1998,113 @@ def _nominatim_places(place_type: str, lat: float, lng: float, radius: int):
                 plng = float(item["lon"])
             except (KeyError, TypeError, ValueError):
                 continue
-            extra = item.get("extratags") or {}
-            addr = item.get("address") or {}
+            dist = round(haversine_m(lat, lng, plat, plng))
+            if dist > radius:
+                continue
+            cat = item.get("category") or ""
+            typ = item.get("type") or ""
+            extra = dict(item.get("extratags") or {})
+            if cat and cat not in extra:
+                extra[cat] = typ
+            name = (item.get("name") or item.get("display_name", "").split(",")[0] or "").strip()
+            tags = {**extra, "name": name}
+            if not _osm_item_matches(place_type, tags):
+                continue
             places.append({
-                "name": item.get("name") or item.get("display_name", "").split(",")[0] or label.title(),
+                "name": name or _DEFAULT_PLACE_NAMES[place_type],
                 "lat": plat, "lng": plng,
-                "address": item.get("display_name"),
-                "phone": extra.get("phone") or extra.get("contact:phone"),
-                "distance_m": round(haversine_m(lat, lng, plat, plng)),
+                "address": item.get("display_name") or _DEFAULT_PLACE_NAMES[place_type],
+                "phone": extra.get("phone") or extra.get("contact:phone") or None,
+                "distance_m": dist,
+                "category": place_type,
+                "source": "openstreetmap",
+                "maps_url": f"https://www.google.com/maps/search/?api=1&query={plat},{plng}",
             })
         return places, None
     except Exception as e:  # noqa: BLE001
         return None, f"nominatim -> {type(e).__name__}: {str(e)[:80]}"
+
+
+def _place_name_tokens(name: str) -> set[str]:
+    stop = {"the", "of", "and", "near", "road", "street", "sector", "block", "no"}
+    return {t for t in re.findall(r"[a-z0-9]+", (name or "").lower()) if len(t) > 2 and t not in stop}
+
+
+def _merge_places(*lists) -> list:
+    out = []
+    seen = set()
+    for lst in lists:
+        for p in lst or []:
+            key = (re.sub(r"\W+", "", (p.get("name") or "").lower())[:22],
+                   round(float(p.get("lat") or 0), 4), round(float(p.get("lng") or 0), 4))
+            if key in seen:
+                continue
+            plat, plng = float(p.get("lat") or 0), float(p.get("lng") or 0)
+            toks = _place_name_tokens(p.get("name") or "")
+            duplicate = False
+            for existing in out:
+                try:
+                    elat, elng = float(existing.get("lat") or 0), float(existing.get("lng") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if haversine_m(plat, plng, elat, elng) > 40:
+                    continue
+                etoks = _place_name_tokens(existing.get("name") or "")
+                if toks & etoks or (not toks and not etoks):
+                    duplicate = True
+                    break
+            if duplicate:
+                continue
+            seen.add(key)
+            out.append(p)
+    out.sort(key=lambda x: x["distance_m"])
+    return out
+
+
+def _google_nearby(place_type: str, lat: float, lng: float, radius: int):
+    gtype = GOOGLE_TYPE.get(place_type, "point_of_interest")
+    params = {"location": f"{lat},{lng}", "radius": radius, "type": gtype, "key": GOOGLE_KEY}
+    if place_type == "womens_help":
+        params = {"location": f"{lat},{lng}", "radius": radius,
+                  "keyword": "women help center shelter mahila", "key": GOOGLE_KEY}
+    elif place_type == "safe_place":
+        params = {"location": f"{lat},{lng}", "radius": radius,
+                  "keyword": "public library community center police station", "key": GOOGLE_KEY}
+    try:
+        r = httpx.get("https://maps.googleapis.com/maps/api/place/nearbysearch/json",
+                      params=params, timeout=12)
+        body = r.json()
+        status = body.get("status")
+        if status not in ("OK", "ZERO_RESULTS"):
+            return None, f"Google Places: {status} {str(body.get('error_message') or '')[:120]}"
+        places = []
+        for p in body.get("results", []):
+            try:
+                loc = p["geometry"]["location"]
+                plat, plng = float(loc["lat"]), float(loc["lng"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            dist = round(haversine_m(lat, lng, plat, plng))
+            if dist > radius:
+                continue
+            name = p.get("name") or _DEFAULT_PLACE_NAMES[place_type]
+            if not _google_place_matches(place_type, p.get("types") or [], name):
+                continue
+            place_id = p.get("place_id")
+            maps_url = (
+                f"https://www.google.com/maps/place/?q=place_id:{place_id}"
+                if place_id else f"https://www.google.com/maps/search/?api=1&query={plat},{plng}"
+            )
+            places.append({
+                "name": name, "lat": plat, "lng": plng,
+                "address": p.get("vicinity") or _DEFAULT_PLACE_NAMES[place_type],
+                "phone": None, "distance_m": dist,
+                "category": place_type, "source": "google",
+                "maps_url": maps_url,
+            })
+        return places, None
+    except Exception as e:  # noqa: BLE001
+        return None, f"Google Places error: {type(e).__name__} {str(e)[:100]}"
 
 
 @app.get("/nearby", tags=["Nearby"])
@@ -1297,59 +2112,142 @@ def nearby(place_type: str = Query("police", alias="type"),
            lat: float = Query(..., ge=-90, le=90),
            lng: float = Query(..., ge=-180, le=180),
            radius: int = Query(3000, ge=200, le=10000)):
-    # Normalize/validate type (backward compatible)
+    if abs(lat) < 0.01 and abs(lng) < 0.01:
+        raise HTTPException(400, "Invalid GPS fix (0, 0). Enable location services and retry; we will never invent nearby places.")
     allowed = {"police", "hospital", "pharmacy", "womens_help", "safe_place"}
     if place_type not in allowed:
-        # allow common aliases
         aliases = {"women": "womens_help", "women_help": "womens_help", "womens": "womens_help",
                    "safe": "safe_place", "public": "safe_place"}
         place_type = aliases.get(place_type, "police")
-    places = []
-    if GOOGLE_KEY:
-        gtype = GOOGLE_TYPE.get(place_type, "point_of_interest")
-        params = {"location": f"{lat},{lng}", "radius": radius, "type": gtype, "key": GOOGLE_KEY}
-        if place_type == "womens_help":
-            params = {"location": f"{lat},{lng}", "radius": radius,
-                      "keyword": "women help center shelter", "key": GOOGLE_KEY}
-            params.pop("type", None)
-        elif place_type == "safe_place":
-            params = {"location": f"{lat},{lng}", "radius": radius,
-                      "keyword": "public library shopping mall community center safe place", "key": GOOGLE_KEY}
-            params.pop("type", None)
-        r = httpx.get("https://maps.googleapis.com/maps/api/place/nearbysearch/json",
-                      params=params, timeout=15)
-        for p in r.json().get("results", []):
-            loc = p["geometry"]["location"]
-            places.append({"name": p.get("name"), "lat": loc["lat"], "lng": loc["lng"],
-                           "address": p.get("vicinity"), "phone": None,
-                           "distance_m": round(haversine_m(lat, lng, loc["lat"], loc["lng"]))})
-    else:
-        # Free, key-less lookup with a short cache so we never hammer the mirrors.
-        cache_key = (place_type, round(lat, 3), round(lng, 3), radius)
-        cached = _PLACE_CACHE.get(cache_key)
-        if cached and time.time() - cached[0] < _PLACE_CACHE_TTL:
-            places = cached[1]
-        else:
-            found, err = _overpass_places(place_type, lat, lng, radius)
-            if found is None or (place_type in ("womens_help", "safe_place") and not found):
-                found2, err2 = _nominatim_places(place_type, lat, lng, radius)
-                if found2 is not None and (not found or len(found2) > len(found)):
-                    found, err = found2, err2
-                elif found is None:
-                    found, err = found2, err2
-            if found is None:
-                raise HTTPException(
-                    502,
-                    "The nearby-places service is temporarily unreachable. "
-                    "Try again in a minute or call a helpline. "
-                    f"({err})"
-                )
-            places = found
-            _PLACE_CACHE[cache_key] = (time.time(), places)
 
-    places.sort(key=lambda x: x["distance_m"])
-    return {"type": place_type, "count": len(places), "places": places[:20],
-            "emergency_numbers": EMERGENCY_NUMBERS}
+    sources_used = []
+    google_list = None
+    google_err = None
+    if GOOGLE_KEY:
+        google_list, google_err = _google_nearby(place_type, lat, lng, radius)
+        if google_list:
+            sources_used.append("google")
+
+    # Always cross-check / merge with verified OpenStreetMap data so we never
+    # return unverified keyword-only results and still work if Google fails.
+    # ~1 m granularity so two nearby but distinct exact GPS fixes never share
+    # cached places or stale distances computed from another location.
+    cache_key = (place_type, round(lat, 5), round(lng, 5), radius)
+    cached = _PLACE_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < _PLACE_CACHE_TTL:
+        osm_places, osm_ok, osm_err = cached[1], True, None
+    else:
+        overpass_list, err1 = _overpass_places(place_type, lat, lng, radius)
+        nom_list = None
+        err2 = None
+        # Nominatim adds named women's help / NGO listings that Overpass tags miss.
+        if place_type in ("womens_help", "safe_place") or overpass_list is None or len(overpass_list) < 3:
+            nom_list, err2 = _nominatim_places(place_type, lat, lng, radius)
+        # None from _overpass_places / _nominatim_places means "service failed",
+        # whereas [] means "responded with zero matching places". Never confuse
+        # a total outage with "there is no help near you".
+        osm_ok = overpass_list is not None or nom_list is not None
+        osm_places = _merge_places(overpass_list, nom_list) if osm_ok else None
+        osm_err = err1 or err2
+        if osm_ok:
+            _PLACE_CACHE[cache_key] = (time.time(), osm_places)
+        if osm_places:
+            sources_used.append("openstreetmap")
+
+    places = _merge_places(google_list, osm_places or [])
+    if google_list is None and not osm_ok:
+        raise HTTPException(
+            502,
+            "Nearby-places services are temporarily unreachable (not a confirmed empty area). "
+            "Call 112 (emergency) or 1091 (women helpline) now. "
+            f"{(google_err or '')} {(osm_err or '')}".strip(),
+        )
+    checked_sources = []
+    if google_list is not None:
+        checked_sources.append("google")
+    if osm_ok:
+        checked_sources.append("openstreetmap")
+    # Recompute every distance from the EXACT GPS coordinates of this request,
+    # even when the OSM/Google response came from cache, then sort nearest first.
+    final_places = places[:25]
+    for p in final_places:
+        try:
+            p["distance_m"] = round(haversine_m(lat, lng, float(p["lat"]), float(p["lng"])))
+        except (KeyError, TypeError, ValueError):
+            pass
+    final_places.sort(key=lambda p: p.get("distance_m", 999999))
+    return {
+        "type": place_type,
+        "latitude": lat,
+        "longitude": lng,
+        "count": len(final_places),
+        "places": final_places,
+        "source": sources_used[0] if sources_used else (checked_sources[0] if checked_sources else ""),
+        "sources": sources_used or checked_sources,
+        "checked_sources": checked_sources,
+        "radius": radius,
+        "verified": True,
+        "emergency_numbers": EMERGENCY_NUMBERS,
+    }
+
+
+_GEOCODE_CACHE: dict = {}
+_GEOCODE_LAST_CALL = [0.0]
+
+
+@app.get("/geocode", tags=["Nearby"])
+def geocode_address(q: str = Query(..., min_length=2, max_length=180),
+                    lat: Optional[float] = Query(None, ge=-90, le=90),
+                    lng: Optional[float] = Query(None, ge=-180, le=180)):
+    """Turns a place name / address into coordinates using OpenStreetMap Nominatim.
+
+    Respects Nominatim's 1 req/sec policy via an in-memory throttle + cache.
+    """
+    query = q.strip()
+    # Allow "lat, lng" typed directly too.
+    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$", query)
+    if m:
+        la, ln = float(m.group(1)), float(m.group(2))
+        if -90 <= la <= 90 and -180 <= ln <= 180:
+            return {"results": [{"name": query, "display_name": f"Coordinates ({la}, {ln})", "lat": la, "lng": ln}]}
+
+    ck = (query.lower(), round(lat, 2) if lat is not None else None, round(lng, 2) if lng is not None else None)
+    cached = _GEOCODE_CACHE.get(ck)
+    if cached and time.time() - cached[0] < 300:
+        return {"results": cached[1]}
+
+    wait = 1.1 - (time.time() - _GEOCODE_LAST_CALL[0])
+    if wait > 0:
+        time.sleep(min(wait, 1.1))
+    params = {"format": "jsonv2", "q": query, "limit": 5, "addressdetails": 1}
+    if lat is not None and lng is not None:
+        delta = 0.6
+        params["viewbox"] = f"{lng - delta},{lat + delta},{lng + delta},{lat - delta}"
+        params["bounded"] = 0
+    try:
+        r = httpx.get(NOMINATIM_URL, params=params, headers=NOMINATIM_HEADERS, timeout=10)
+        _GEOCODE_LAST_CALL[0] = time.time()
+        if r.status_code != 200:
+            raise HTTPException(502, "Place search is busy right now. Try again in a moment.")
+        results = []
+        for item in r.json():
+            try:
+                la, ln = float(item["lat"]), float(item["lon"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            name = (item.get("name") or (item.get("display_name") or "").split(",")[0] or query).strip()
+            results.append({
+                "name": name,
+                "display_name": item.get("display_name") or name,
+                "lat": la,
+                "lng": ln,
+            })
+        _GEOCODE_CACHE[ck] = (time.time(), results)
+        return {"results": results}
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Place search failed ({type(e).__name__}). You can still enter latitude/longitude.")
 
 
 # --------------------------------------------------------------------------
@@ -1475,39 +2373,171 @@ def list_checkins(uid: str = Depends(current_user)):
 # --------------------------------------------------------------------------
 # Safe route (Google Directions + risk score)
 # --------------------------------------------------------------------------
+def _decimate_points(pts: list, limit: int = 120) -> list[dict]:
+    if not pts:
+        return []
+    step = max(1, math.ceil(len(pts) / limit))
+    sub = list(pts[::step])
+    if sub[-1] != pts[-1]:
+        sub.append(pts[-1])
+    return [{"latitude": round(float(la), 6), "longitude": round(float(ln), 6)} for la, ln in sub]
+
+
+def _format_distance(meters: float) -> str:
+    if meters >= 1000:
+        return f"{meters / 1000:.1f} km"
+    return f"{max(10, int(round(meters)))} m"
+
+
+def _format_duration(seconds: float) -> str:
+    mins = max(1, int(round(seconds / 60.0)))
+    if mins >= 60:
+        return f"{mins // 60} hr {mins % 60} min"
+    return f"{mins} min"
+
+
+def _route_item(enc: str, summary: str, dist_m: float, dur_s: float, provider: str,
+                now: datetime, estimated: bool = False, note: str = "",
+                origin: tuple[float, float] | None = None,
+                dest: tuple[float, float] | None = None,
+                mode: str = "walking") -> Optional[dict]:
+    try:
+        pts = polyline.decode(enc, 5)
+    except Exception:  # noqa: BLE001
+        pts = []
+    if not pts:
+        return None
+    step = max(1, len(pts) // 12)
+    sample = pts[::step][:14] or pts[:1]
+    try:
+        lv = [risk_level(now.hour, now.weekday(), la, ln) for la, ln in sample]
+    except Exception:  # noqa: BLE001
+        lv = [0 for _ in sample]
+    avg = sum(lv) / max(1, len(lv))
+    travel_mode = {"walking": "walking", "driving": "driving", "bicycling": "bicycling", "transit": "transit"}.get(mode, "walking")
+    maps_url = None
+    if origin and dest:
+        maps_url = (
+            "https://www.google.com/maps/dir/?api=1"
+            f"&origin={origin[0]},{origin[1]}"
+            f"&destination={dest[0]},{dest[1]}"
+            f"&travelmode={travel_mode}"
+        )
+    return {
+        "summary": summary or ("Direct estimate" if estimated else "Route"),
+        "distance": _format_distance(dist_m),
+        "distance_m": round(dist_m),
+        "duration": _format_duration(dur_s),
+        "duration_s": int(round(dur_s)),
+        "risk_score": round(avg, 2),
+        "risk_label": RISK_LABELS[min(2, int(round(avg)))],
+        "polyline": enc,
+        "points": _decimate_points(pts),
+        "provider": provider,
+        "estimated": bool(estimated),
+        "note": note,
+        "maps_url": maps_url,
+    }
+
+
 @app.get("/route/safe", tags=["AI"])
 def safe_route(origin_lat: float, origin_lng: float, dest_lat: float, dest_lng: float,
                mode: Literal["walking", "driving", "bicycling", "transit"] = "walking"):
-    if not GOOGLE_KEY:
-        raise HTTPException(503, "GOOGLE_MAPS_KEY not configured")
-    r = httpx.get("https://maps.googleapis.com/maps/api/directions/json", params={
-        "origin": f"{origin_lat},{origin_lng}", "destination": f"{dest_lat},{dest_lng}",
-        "alternatives": "true", "mode": mode, "key": GOOGLE_KEY}, timeout=20).json()
-    if r.get("status") != "OK":
-        raise HTTPException(502, f"Directions API: {r.get('status')}")
+    if (abs(origin_lat) < 0.01 and abs(origin_lng) < 0.01) or (abs(dest_lat) < 0.01 and abs(dest_lng) < 0.01):
+        raise HTTPException(400, "Invalid GPS fix (0, 0). Enable location services and retry; we will never invent a route.")
     now = datetime.now(LOCAL_TZ)
     out = []
-    for rt in r["routes"]:
-        enc = rt["overview_polyline"]["points"]
-        pts = polyline.decode(enc)
-        step = max(1, len(pts) // 8)
-        sample = pts[::step][:10]
-        lv = [risk_level(now.hour, now.weekday(), la, ln) for la, ln in sample]
-        avg = sum(lv) / len(lv)
-        leg = rt["legs"][0]
-        out.append({
-            "summary": rt.get("summary", ""),
-            "distance": leg["distance"]["text"],
-            "duration": leg["duration"]["text"],
-            "duration_s": leg["duration"]["value"],
-            "risk_score": round(avg, 2),
-            "risk_label": RISK_LABELS[min(2, round(avg))],
-            "polyline": enc,
-        })
+
+    # 1) Google Directions (if configured and returning OK)
+    if GOOGLE_KEY:
+        try:
+            r = httpx.get("https://maps.googleapis.com/maps/api/directions/json", params={
+                "origin": f"{origin_lat},{origin_lng}", "destination": f"{dest_lat},{dest_lng}",
+                "alternatives": "true", "mode": mode, "key": GOOGLE_KEY},
+                timeout=httpx.Timeout(8.0, connect=4.0)).json()
+            if r.get("status") == "OK":
+                for rt in r.get("routes", []):
+                    enc = (rt.get("overview_polyline") or {}).get("points", "")
+                    legs = rt.get("legs") or [{}]
+                    leg = legs[0]
+                    dist_m = float((leg.get("distance") or {}).get("value") or 0)
+                    dur_s = float((leg.get("duration") or {}).get("value") or 0)
+                    item = _route_item(enc, rt.get("summary", "Google route"), dist_m, dur_s,
+                                       "google", now, origin=(origin_lat, origin_lng),
+                                       dest=(dest_lat, dest_lng), mode=mode)
+                    if item:
+                        out.append(item)
+        except Exception as e:  # noqa: BLE001
+            print("Google directions error (falling back to OSRM):", e)
+
+    # 2) Free OSRM fallback (no API key required)
+    provider_used = "google" if out else ""
+    if not out:
+        profile = {"walking": "foot", "driving": "driving", "bicycling": "bike", "transit": "foot"}.get(mode, "foot")
+        tried = []
+        for prof in (profile, "driving"):
+            if prof in tried:
+                continue
+            tried.append(prof)
+            try:
+                url = f"https://router.project-osrm.org/route/v1/{prof}/{origin_lng},{origin_lat};{dest_lng},{dest_lat}"
+                r = httpx.get(url, params={"alternatives": "true", "overview": "full", "geometries": "polyline", "steps": "false"},
+                              headers={"User-Agent": OVERPASS_HEADERS["User-Agent"]},
+                              timeout=httpx.Timeout(8.0, connect=3.5))
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                if data.get("code") != "Ok":
+                    continue
+                note = ""
+                if prof != profile:
+                    note = f"{mode.capitalize()} path approximated along roads."
+                for idx, rt in enumerate(data.get("routes", [])[:4]):
+                    enc = rt.get("geometry") or ""
+                    summary = f"{mode.capitalize()} route {idx + 1}"
+                    if note:
+                        summary = note
+                    item = _route_item(enc, summary, float(rt.get("distance") or 0),
+                                       float(rt.get("duration") or 0), "osrm", now,
+                                       note=note or "OpenStreetMap road routing (OSRM)",
+                                       origin=(origin_lat, origin_lng), dest=(dest_lat, dest_lng), mode=mode)
+                    if item:
+                        out.append(item)
+                if out:
+                    provider_used = "osrm"
+                    break
+            except (httpx.ConnectError, httpx.TimeoutException) as e:
+                # Host unreachable or blackholing TCP connects — trying another
+                # profile on the same host just doubles the wait past app timeout.
+                print("OSRM unreachable (using direct estimate):", e)
+                break
+            except Exception as e:  # noqa: BLE001
+                print("OSRM directions error:", e)
+
+    # 3) Honest last-resort direct estimate so navigation still shows a line
+    if not out:
+        dist_m = haversine_m(origin_lat, origin_lng, dest_lat, dest_lng)
+        speed_mps = {"walking": 1.3, "driving": 9.0, "bicycling": 4.5, "transit": 5.0}.get(mode, 1.3)
+        pts = [
+            (origin_lat + (dest_lat - origin_lat) * t / 40.0, origin_lng + (dest_lng - origin_lng) * t / 40.0)
+            for t in range(41)
+        ]
+        enc = polyline.encode(pts, 5)
+        item = _route_item(enc, "Straight-line estimate (routing service unreachable)",
+                           dist_m * 1.25, (dist_m * 1.25) / speed_mps, "direct", now,
+                           estimated=True,
+                           note="Estimated straight line — open in Google Maps for turn-by-turn directions.",
+                           origin=(origin_lat, origin_lng), dest=(dest_lat, dest_lng), mode=mode)
+        if item:
+            out.append(item)
+        provider_used = "direct"
+
     out.sort(key=lambda x: (x["risk_score"], x["duration_s"]))
     for i, o in enumerate(out):
         o["safest"] = (i == 0)
-    return {"routes": out}
+    return {"routes": out, "provider": provider_used,
+            "origin": {"latitude": origin_lat, "longitude": origin_lng},
+            "destination": {"latitude": dest_lat, "longitude": dest_lng}}
 
 
 # --------------------------------------------------------------------------
@@ -1683,6 +2713,225 @@ timer=setInterval(tick,5000);
 </script></body></html>"""
 
 
+AUTH_PAGE_CSS = """
+  :root{--primary:#5b4bff;--primary-dark:#3f2fd1;--ink:#101322;--muted:#626a7e;--bg:#f4f5fa;--border:#e5e8f0;--ok:#0b7f72;--err:#c62828}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);padding:20px 14px 40px;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:460px;margin:0 auto}
+  .hero{background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;border-radius:22px;padding:24px 22px;margin-bottom:16px;box-shadow:0 10px 26px rgba(79,70,229,.22)}
+  .hero h1{margin:0;font-size:23px;letter-spacing:-.4px}
+  .hero p{margin:6px 0 0;font-size:13.5px;opacity:.9}
+  .card{background:#fff;border:1px solid var(--border);border-radius:18px;padding:20px;margin-bottom:14px;box-shadow:0 6px 20px rgba(16,19,34,.05)}
+  h2{margin:0 0 10px;font-size:16px}
+  label{display:block;font-size:13px;font-weight:600;margin:12px 0 6px;color:#2c3245}
+  input{width:100%;padding:13px 14px;border:1.5px solid var(--border);border-radius:12px;font-size:16px;background:#fafbff;color:var(--ink)}
+  input:focus{outline:none;border-color:var(--primary);background:#fff}
+  button,.btn{width:100%;border:none;cursor:pointer;margin-top:14px;padding:14px;border-radius:13px;font-size:15px;font-weight:700;background:var(--primary);color:#fff;text-decoration:none;text-align:center;display:inline-block}
+  button:disabled{opacity:.6}
+  .btn.alt{background:#eef0ff;color:var(--primary-dark)}
+  .msg{margin-top:14px;padding:12px 14px;border-radius:12px;font-size:13.5px;line-height:1.45;display:none;white-space:pre-wrap}
+  .msg.info{display:block;background:#eef2ff;color:#2d2a7a}
+  .msg.ok{display:block;background:#e3f7f4;color:var(--ok)}
+  .msg.err{display:block;background:#fdecec;color:var(--err)}
+  .code{font-size:26px;font-weight:800;letter-spacing:4px;text-align:center;background:#fff8e1;color:#8a5300;border:1.5px dashed #f0b429;padding:12px;border-radius:12px;margin-top:12px;display:none}
+  .muted{font-size:12.5px;color:var(--muted);line-height:1.5;margin-top:10px}
+  .links{display:flex;gap:10px;margin-top:8px}
+  .links a{flex:1;text-align:center;font-size:13px;color:var(--primary);text-decoration:none;padding:10px;font-weight:600}
+"""
+
+
+RESET_PASSWORD_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reset Password | Suraksha</title><style>__CSS__</style></head><body>
+<div class="wrap">
+  <div class="hero"><h1>Reset your password</h1><p>Suraksha account recovery</p></div>
+
+  <div class="card">
+    <h2>1. Get a 6-digit reset code</h2>
+    <label for="ident">Registered phone number or email</label>
+    <input id="ident" type="text" placeholder="9876543210 or you@example.com" autocomplete="username">
+    <button id="sendBtn" type="button">Send reset code</button>
+    <div id="reqMsg" class="msg"></div>
+    <div id="devCodeBox" class="code"></div>
+    <div id="devNote" class="muted" style="display:none">Development mode: SMS/email gateway is not configured on this server, so your code is shown above.</div>
+  </div>
+
+  <div class="card">
+    <h2>2. Enter code &amp; new password</h2>
+    <label for="token">6-digit code (or reset link token)</label>
+    <input id="token" type="text" placeholder="123456" autocomplete="one-time-code" autocapitalize="off">
+    <label for="pw">New password (min 8 characters)</label>
+    <input id="pw" type="password" placeholder="New password" autocomplete="new-password">
+    <label for="pw2">Confirm new password</label>
+    <input id="pw2" type="password" placeholder="Confirm new password" autocomplete="new-password">
+    <button id="resetBtn" type="button">Update password</button>
+    <div id="resMsg" class="msg"></div>
+  </div>
+
+  <div class="card links">
+    <a href="/login">Sign in on web</a>
+    <a href="suraksha://reset-password" id="openApp">Open in mobile app</a>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+function show(id, text, kind){ const el = $(id); el.className = 'msg ' + kind; el.textContent = text; }
+const qs = new URLSearchParams(location.search);
+if (qs.get('token')) $('token').value = qs.get('token');
+if (qs.get('phone')) $('ident').value = qs.get('phone');
+if (qs.get('email')) $('ident').value = qs.get('email');
+$('openApp').href = 'suraksha://reset-password' + (qs.get('token') ? '?token=' + encodeURIComponent(qs.get('token')) : '');
+
+$('sendBtn').onclick = async () => {
+  const val = $('ident').value.trim();
+  if (!val) { show('reqMsg', 'Enter your registered phone number or email first.', 'err'); return; }
+  $('sendBtn').disabled = true;
+  try {
+    const body = val.includes('@') ? { email: val } : { phone: val };
+    const r = await fetch('/auth/forgot-password', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || 'Could not request reset code');
+    const detail = d.delivery ? ('\n\nDelivery info: ' + d.delivery) : '';
+    show('reqMsg', (d.message || 'If the account exists, a reset code was issued.') + detail, d.sms_sent || d.email_sent ? 'ok' : 'info');
+    if (d.dev_code) {
+      $('devCodeBox').style.display = 'block';
+      $('devCodeBox').textContent = d.dev_code;
+      $('devNote').style.display = 'block';
+      $('token').value = d.dev_code;
+    } else {
+      $('devCodeBox').style.display = 'none';
+      $('devNote').style.display = 'none';
+    }
+  } catch (e) { show('reqMsg', e.message || String(e), 'err'); }
+  $('sendBtn').disabled = false;
+};
+
+$('resetBtn').onclick = async () => {
+  const tok = $('token').value.trim();
+  const p1 = $('pw').value, p2 = $('pw2').value;
+  if (!tok) { show('resMsg', 'Enter the 6-digit code or reset link token.', 'err'); return; }
+  if (p1.length < 8) { show('resMsg', 'New password must be at least 8 characters.', 'err'); return; }
+  if (p1 !== p2) { show('resMsg', 'Passwords do not match.', 'err'); return; }
+  $('resetBtn').disabled = true;
+  try {
+    const ident = $('ident').value.trim();
+    const payload = { token: tok, new_password: p1 };
+    if (ident.includes('@')) payload.email = ident; else if (ident) payload.phone = ident;
+    const r = await fetch('/auth/reset-password', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || 'Reset failed');
+    show('resMsg', (d.message || 'Password updated!') + '\nGo to Sign in below to use your new password.', 'ok');
+  } catch (e) { show('resMsg', e.message || String(e), 'err'); }
+  $('resetBtn').disabled = false;
+};
+</script></body></html>"""
+
+
+VERIFY_EMAIL_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Verify Email | Suraksha</title><style>__CSS__</style></head><body>
+<div class="wrap">
+  <div class="hero"><h1>Email verification</h1><p>Confirming your Suraksha email address</p></div>
+  <div class="card">
+    <h2 id="title">Verifying your email...</h2>
+    <p class="muted" id="detail">Please wait a moment.</p>
+    <button id="retryBtn" type="button" style="display:none">Verify now</button>
+    <div class="links"><a href="/login">Go to sign in</a></div>
+  </div>
+</div>
+<script>
+const token = new URLSearchParams(location.search).get('token') || '';
+async function run(){
+  const btn = document.getElementById('retryBtn');
+  if(!token){ document.getElementById('title').textContent = 'Missing verification token'; document.getElementById('detail').textContent = 'Open the full link sent to your email.'; return; }
+  btn.style.display = 'none';
+  try{
+    const r = await fetch('/auth/verify-email', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({token})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'Verification failed');
+    document.getElementById('title').textContent = 'Email verified ✓';
+    document.getElementById('detail').textContent = 'Your email is verified. You can now sign in to Suraksha.';
+  }catch(e){
+    document.getElementById('title').textContent = 'Verification link invalid or expired';
+    document.getElementById('detail').textContent = e.message || String(e);
+    btn.style.display = 'block';
+  }
+}
+document.getElementById('retryBtn').onclick = run;
+run();
+</script></body></html>"""
+
+
+WEB_LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in | Suraksha</title><style>__CSS__</style></head><body>
+<div class="wrap">
+  <div class="hero"><h1>Sign in to Suraksha</h1><p>Web account access &amp; password check</p></div>
+  <div class="card">
+    <h2>Your account</h2>
+    <label for="ident">Phone number or email</label>
+    <input id="ident" type="text" placeholder="9876543210 or you@example.com" autocomplete="username">
+    <label for="pw">Password</label>
+    <input id="pw" type="password" placeholder="Password" autocomplete="current-password">
+    <button id="loginBtn" type="button">Sign in</button>
+    <div id="msg" class="msg"></div>
+    <div id="profile" class="muted" style="display:none"></div>
+  </div>
+  <div class="card links">
+    <a href="/reset-password">Forgot password?</a>
+    <a href="suraksha://login">Open mobile app</a>
+  </div>
+  <p class="muted" id="srv"></p>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+$('srv').textContent = 'Connected to API: ' + location.origin;
+fetch('/health').then(r => r.json()).then(h => {
+  const dbMode = h.database === 'supabase' ? 'Supabase (shared across devices)' : 'LOCAL JSON on this server only (accounts are NOT shared with other servers/databases)';
+  $('srv').textContent = 'Connected to API: ' + location.origin + '  |  Database: ' + dbMode;
+}).catch(() => {});
+function show(t, kind){ const m = $('msg'); m.className = 'msg ' + kind; m.textContent = t; }
+$('loginBtn').onclick = async () => {
+  const val = $('ident').value.trim(), pw = $('pw').value;
+  if(!val || !pw){ show('Enter your phone/email and password.', 'err'); return; }
+  $('loginBtn').disabled = true;
+  try{
+    const body = val.includes('@') ? { email: val, password: pw } : { phone: val, password: pw };
+    const r = await fetch('/auth/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'Sign in failed');
+    localStorage.setItem('suraksha_token', d.token);
+    show('Signed in successfully as ' + (d.user && d.user.name ? d.user.name : 'user') + '.', 'ok');
+    const p = $('profile'); p.style.display = 'block';
+    p.textContent = 'Name: ' + (d.user?.name || '-') + ' | Phone: ' + (d.user?.phone || '-') + ' | Email: ' + (d.user?.email || '-');
+  }catch(e){ show(e.message || String(e), 'err'); }
+  $('loginBtn').disabled = false;
+};
+$('pw').addEventListener('keydown', e => { if(e.key === 'Enter') $('loginBtn').click(); });
+</script></body></html>"""
+
+
+@app.get("/reset-password", response_class=HTMLResponse, tags=["Auth"])
+def reset_password_page():
+    return HTMLResponse(RESET_PASSWORD_HTML.replace("__CSS__", AUTH_PAGE_CSS),
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/verify-email", response_class=HTMLResponse, tags=["Auth"])
+def verify_email_page():
+    return HTMLResponse(VERIFY_EMAIL_HTML.replace("__CSS__", AUTH_PAGE_CSS),
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/login", response_class=HTMLResponse, tags=["Auth"])
+def login_page():
+    return HTMLResponse(WEB_LOGIN_HTML.replace("__CSS__", AUTH_PAGE_CSS),
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.get("/track/{token}", response_class=HTMLResponse, tags=["Tracking"])
 def track_page(token: str):
     safe = "".join(ch for ch in token if ch.isalnum() or ch in "-_")
@@ -1786,10 +3035,110 @@ if LOCAL_MODE:
         return FileResponse(target)
 
 
+# Best-effort background warmup for custom wake-word STT (does not block startup).
+try:
+    if (os.getenv("VOICE_STT_WARMUP") or "1").strip().lower() not in ("0", "false", "no", "off"):
+        threading.Thread(target=warm_voice_stt, daemon=True, name="voice-stt-warmup").start()
+except Exception:
+    pass
+
+
+@app.post("/voice/transcribe", tags=["Voice"])
+async def voice_transcribe(
+    request: Request,
+    uid: str = Depends(current_user),
+):
+    """
+    Transcribe a short spoken audio clip and report whether it matches the user's
+    custom wake phrase. Used by the Expo Go / no-native-STT fallback so custom
+    voice activation works on real phones.
+
+    Accepts either JSON {audio_base64, phrase, language?} or multipart form with
+    `audio` file field (and optional `phrase`, `language` fields).
+    """
+    rate_limit(f"voice-stt:{uid}", limit=60, seconds=60)
+
+    raw = b""
+    filename = "audio.wav"
+    phrase_value = ""
+    lang_value = None
+    ctype = (request.headers.get("content-type") or "").lower()
+
+    if ctype.startswith("application/json") or "application/json" in ctype:
+        try:
+            payload = await request.json()
+        except Exception:
+            raise HTTPException(400, "Invalid JSON body")
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Expected JSON object")
+        phrase_value = str(payload.get("phrase") or "").strip()[:120]
+        lang_raw = str(payload.get("language") or "").strip()[:16]
+        lang_value = lang_raw or None
+        b64 = str(payload.get("audio_base64") or "").strip()
+        if len(b64) > 2_000_000:
+            raise HTTPException(413, "Audio clip is too large (max ~8 seconds)")
+        if "," in b64 and b64.lower().startswith("data:"):
+            b64 = b64.split(",", 1)[1]
+        b64 += "=" * ((4 - len(b64) % 4) % 4)
+        try:
+            raw = base64.b64decode(b64, validate=False)
+        except Exception:
+            raise HTTPException(400, "Invalid audio_base64 payload")
+    elif "multipart/form-data" in ctype:
+        form = await request.form()
+        phrase_value = str(form.get("phrase") or "").strip()[:120]
+        lang_raw = str(form.get("language") or "").strip()[:16]
+        lang_value = lang_raw or None
+        upload = form.get("audio")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(400, "Provide an 'audio' file field in multipart form")
+        raw = await upload.read()
+        filename = getattr(upload, "filename", None) or filename
+    else:
+        raise HTTPException(400, "Provide application/json with audio_base64 or multipart/form-data with audio")
+
+    if not raw:
+        raise HTTPException(400, "Audio payload was empty")
+    if len(raw) > 900_000:
+        raise HTTPException(413, "Audio clip is too large (max ~8 seconds)")
+
+    try:
+        result = transcribe_audio_bytes(raw, phrase=phrase_value, filename=filename, language=lang_value)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:
+        # model unavailable/misconfigured
+        raise HTTPException(503, f"Voice recognition unavailable: {e}")
+    except Exception as e:
+        raise HTTPException(503, f"Voice recognition failed: {e}")
+
+    return {
+        "ok": True,
+        **result,
+        "phrase": phrase_value,
+    }
+
+
 @app.get("/health", tags=["Health"])
 @app.get("/", tags=["Health"])
 def health():
-    return {"status": "ok", "service": "safety-app-api",
-            "database": "local" if LOCAL_MODE else "supabase",
-            "sms": bool(TWILIO_SID), "push": fcm_init(),
-            "risk_model": _model_available(), "google_maps": bool(GOOGLE_KEY)}
+    render_env = bool(os.getenv("RENDER_EXTERNAL_URL"))
+    resp = {
+        "status": "ok", "service": "safety-app-api",
+        "database": "local" if LOCAL_MODE else "supabase",
+        "sms": sms_configured(), "sms_provider": next((k for k, v in sms_providers_status().items() if v), None),
+        "sms_providers": sms_providers_status(),
+        "push": fcm_init(), "expo_push": True,
+        "risk_model": _model_available(), "google_maps": bool(GOOGLE_KEY),
+        "google_client_id": bool(allowed_google_client_ids()),
+        "email_smtp": bool(SMTP_HOST and SMTP_FROM),
+        "voice_stt": stt_status(),
+        "app_url": public_base_url(),
+    }
+    if LOCAL_MODE and render_env:
+        resp["database_warning"] = (
+            "Server is using the ephemeral local JSON database on Render; accounts reset on redeploy "
+            "and are separate from your PC's .local_db.json. Connect Supabase or set LOCAL_DB_PATH "
+            "to a mounted persistent disk."
+        )
+    return resp

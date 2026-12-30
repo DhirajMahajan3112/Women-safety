@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Alert, Linking, Pressable, StyleSheet, Switch, Text, View } from "react-native";
+import { Alert, Linking, Pressable, Switch, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Screen from "../../components/Screen";
 import Card from "../../components/Card";
@@ -13,7 +13,7 @@ import { contactsApi } from "../../api/endpoints";
 import { useToast } from "../../context/ToastContext";
 import { isValidPhone } from "../../utils/validation";
 import { initials } from "../../utils/format";
-import { colors, spacing, typography } from "../../theme";
+import { colors, spacing, typography, createThemedStyles } from "../../theme";
 
 const MAX_CONTACTS = 5;
 
@@ -166,6 +166,7 @@ export default function ContactsScreen({ navigation }) {
   return (
     <Screen>
       <AppHeader
+        compact
         title="Emergency contacts"
         subtitle={`${list.length} of ${MAX_CONTACTS} added`}
         onBack={() => navigation.goBack()}
@@ -316,7 +317,7 @@ export default function ContactsScreen({ navigation }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   flex: { flex: 1 },
   addBtn: {
     width: 38,
@@ -363,4 +364,4 @@ const s = StyleSheet.create({
   limitNote: { marginTop: spacing.md, color: colors.textSubtle, fontSize: typography.size.sm, textAlign: "center" },
   errorTitle: { color: colors.dangerDark, fontWeight: typography.weight.bold, fontSize: typography.size.md },
   errorBody: { color: colors.dangerDark, marginTop: spacing.xs, fontSize: typography.size.base },
-});
+}));

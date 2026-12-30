@@ -46,14 +46,22 @@ def main():
     token = r.json()["token"]
     auth = {"Authorization": f"Bearer {token}"}
 
+    r = client.post("/auth/login", json={"identifier": phone, "password": "secret123"})
+    check("POST /auth/login with identifier -> SignInScreen",
+          r.status_code == 200 and "token" in r.json() and "user" in r.json(), r.text[:160])
+
     client.post("/contacts", json={"name": "Mom", "phone": "9123456780",
                                    "relation": "Mother"}, headers=auth)
 
     r = client.post("/sos/start", json={"lat": 28.61, "lng": 77.21, "trigger_type": "button"},
                     headers=auth)
     alert = r.json()
-    ok, detail = has_fields(alert, ["alert_id", "track_token", "track_link", "contacts"])
+    ok, detail = has_fields(alert, ["alert_id", "track_token", "track_link", "contacts", "notify"])
     check("POST /sos/start -> AlertContext.startSOS", r.status_code == 200 and ok, detail)
+    if isinstance(alert.get("notify"), dict):
+        ok, detail = has_fields(alert["notify"], ["sms_sent", "sms_total", "push_sent",
+                                                  "push_total", "sms_configured"])
+        check("notify -> ActiveAlertScreen honest delivery banner", ok, detail)
     ok, detail = has_fields(alert["contacts"][0], ["name", "phone"])
     check("contacts[] -> ActiveAlertScreen contact rows", ok, detail)
 
@@ -106,10 +114,30 @@ def main():
     nearby = r.json()
     ok, detail = has_fields(nearby, ["type", "count", "places", "emergency_numbers"])
     check("GET /nearby -> NearbyScreen", r.status_code == 200 and ok, detail)
+    if r.status_code == 200:
+        ok, detail = has_fields(nearby, ["source", "verified"])
+        check("nearby source/verified badges -> NearbyScreen", ok, detail)
     if nearby.get("places"):
         ok, detail = has_fields(nearby["places"][0], ["name", "lat", "lng", "address",
                                                        "phone", "distance_m"])
         check("places[] -> NearbyScreen list rows + map markers", ok, detail)
+
+    # --- SafeRouteScreen -> routeApi.safe / routeApi.geocode ---------------
+    r = client.get("/route/safe", params={"origin_lat": 28.61, "origin_lng": 77.21,
+                                          "dest_lat": 28.62, "dest_lng": 77.22,
+                                          "mode": "walking"}, timeout=60.0)
+    route_body = r.json() if r.status_code == 200 else {}
+    ok, detail = has_fields(route_body, ["provider", "routes"])
+    check("GET /route/safe -> SafeRouteScreen", r.status_code == 200 and ok, detail)
+    if route_body.get("routes"):
+        ok, detail = has_fields(route_body["routes"][0],
+                                ["points", "polyline", "distance", "duration",
+                                 "risk_score", "risk_label", "estimated", "safest"])
+        check("routes[] -> SafeRouteScreen cards + Polyline", ok, detail)
+
+    r = client.get("/geocode", params={"q": "28.6100, 77.2300"}, timeout=15.0)
+    ok, detail = has_fields((r.json().get("results") or [{}])[0], ["name", "display_name", "lat", "lng"])
+    check("GET /geocode -> SafeRouteScreen place search", r.status_code == 200 and ok, detail)
 
     # --- HelpScreen -> nearbyApi.helplines ----------------------------------
     r = client.get("/emergency/numbers")
@@ -133,6 +161,15 @@ def main():
     ok, detail = has_fields(contacts[0], ["id", "name", "phone", "relation"]) \
         if contacts else (False, "no contacts")
     check("GET /contacts -> ContactsScreen", ok, detail)
+
+    # --- AlertContext.resolveSOS -> sosApi.resolve --------------------------
+    r = client.post(f"/sos/{alert['alert_id']}/resolve", headers=auth)
+    res_body = r.json() if r.status_code == 200 else {}
+    ok, detail = has_fields(res_body, ["ok", "notify"])
+    check("POST /sos/{id}/resolve -> resolveSOS notify summary", r.status_code == 200 and ok, detail)
+    if isinstance(res_body.get("notify"), dict):
+        ok, detail = has_fields(res_body["notify"], ["sms_sent", "push_sent"])
+        check("resolve notify counts -> safety toast", ok, detail)
 
     print(f"\n{passed} passed, {failed} failed\n")
     return 1 if failed else 0

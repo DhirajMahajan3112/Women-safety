@@ -10,7 +10,7 @@ import { SegmentedControl } from "../../components/List";
 import { ErrorState } from "../../components/EmptyState";
 import { riskApi } from "../../api/endpoints";
 import { getCurrentPosition, getAreaName } from "../../utils/location";
-import { colors, spacing, typography } from "../../theme";
+import { colors, fonts, spacing, typography, createThemedStyles } from "../../theme";
 
 const CROWD = [
   { label: "Empty", value: 0 },
@@ -92,15 +92,16 @@ export default function SafetyCheckScreen() {
 
   return (
     <Screen>
-      <AppHeader title="Safety check" subtitle="How risky is your current surroundings?" />
+      <AppHeader eyebrow="AI RISK SCAN" title="Safety check" subtitle="How safe are your surroundings right now?" />
 
-      <Card style={s.resultCard}>
+      <Card style={s.resultCard} glow={result?.risk === "High"}>
         {error ? (
           <ErrorState message={error} onRetry={runCheck} title="Safety check failed" />
         ) : result ? (
           <>
             <View style={s.resultHead}>
               <View style={s.flex}>
+                <Text style={s.scanKicker}>LIVE ENVIRONMENT READOUT</Text>
                 <Text style={s.resultTitle}>{area ? `Around ${area}` : "Current area"}</Text>
                 <Text style={s.resultSub}>
                   {new Date().toLocaleString(undefined, {
@@ -114,32 +115,57 @@ export default function SafetyCheckScreen() {
             </View>
 
             <View style={s.scoreWrap}>
-              <Text style={[s.score, { color: scoreColor(result.risk) }]}>
-                {Math.round((result.level + 1) * 33)}%
-              </Text>
-              <Text style={s.scoreLabel}>estimated risk</Text>
+              <View style={[s.dial, { borderColor: `${scoreColor(result.risk)}26` }]}>
+                <View
+                  style={[
+                    s.dialArc,
+                    {
+                      borderTopColor: scoreColor(result.risk),
+                      borderRightColor: result.risk === "Low" ? "transparent" : scoreColor(result.risk),
+                      borderBottomColor: result.risk === "High" ? scoreColor(result.risk) : "transparent",
+                      borderLeftColor: result.risk === "High" ? scoreColor(result.risk) : "transparent",
+                      transform: [{ rotate: result.risk === "Low" ? "38deg" : result.risk === "Medium" ? "-45deg" : "0deg" }],
+                    },
+                  ]}
+                />
+                <View style={s.dialInner}>
+                  <Text style={[s.score, { color: scoreColor(result.risk) }]}>
+                    {Math.round((result.level + 1) * 33)}%
+                  </Text>
+                  <Text style={s.scoreLabel}>risk index</Text>
+                </View>
+              </View>
             </View>
 
             <View style={s.advice}>
               {(ADVICE[result.risk] || ADVICE.Medium).map((tip) => (
                 <View key={tip} style={s.tipRow}>
-                  <Ionicons name="shield-checkmark-outline" size={16} color={colors.primary} />
+                  <View style={s.tipIcon}>
+                    <Ionicons name="shield-checkmark" size={13} color={colors.primaryDark} />
+                  </View>
                   <Text style={s.tip}>{tip}</Text>
                 </View>
               ))}
             </View>
 
-            <Text style={s.modelNote}>
-              Assessment by the trained risk model ({result.model === "random_forest" ? "random forest" : "rule based"}).
-            </Text>
+            <View style={s.modelRow}>
+              <Ionicons name="hardware-chip-outline" size={13} color={colors.textSubtle} />
+              <Text style={s.modelNote}>
+                {result.model === "random_forest" ? "Random forest model" : "Rule-based model"} · time, crowd & lighting
+              </Text>
+            </View>
           </>
         ) : (
-          <Text style={s.resultSub}>Running your first assessment…</Text>
+          <View style={s.loadingWrap}>
+            <Ionicons name="scan-outline" size={26} color={colors.primary} />
+            <Text style={s.resultSub}>Running your first assessment…</Text>
+          </View>
         )}
       </Card>
 
       <Card style={s.inputsCard}>
-        <Text style={s.inputTitle}>How is the area right now?</Text>
+        <Text style={s.inputTitle}>Tune the scan</Text>
+        <Text style={s.inputSub}>Tell the model what you can see around you.</Text>
 
         <Text style={s.label}>People around you</Text>
         <SegmentedControl options={CROWD} value={crowd} onChange={setCrowd} />
@@ -168,38 +194,51 @@ function scoreColor(risk) {
   return colors.success;
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   flex: { flex: 1 },
   resultCard: { marginBottom: spacing.base },
   resultHead: { flexDirection: "row", alignItems: "flex-start", gap: spacing.md },
-  resultTitle: { fontSize: typography.size.md, fontWeight: typography.weight.bold, color: colors.text },
-  resultSub: { fontSize: typography.size.sm, color: colors.textMuted, marginTop: 2 },
+  scanKicker: { fontSize: 9, letterSpacing: 1.5, color: colors.accent, fontFamily: fonts.bodyBold, marginBottom: 5 },
+  resultTitle: { fontSize: typography.size.lg, fontFamily: fonts.heading, color: colors.text, letterSpacing: -0.3 },
+  resultSub: { fontSize: typography.size.sm, color: colors.textMuted, marginTop: 3, fontFamily: fonts.body },
+  loadingWrap: { alignItems: "center", paddingVertical: spacing.xl, gap: spacing.sm },
 
-  scoreWrap: { alignItems: "center", marginVertical: spacing.lg },
-  score: { fontSize: typography.size.hero, fontWeight: typography.weight.black, letterSpacing: -1 },
-  scoreLabel: { fontSize: typography.size.sm, color: colors.textMuted, textTransform: "uppercase", letterSpacing: 1 },
+  scoreWrap: { alignItems: "center", marginVertical: spacing.xl },
+  dial: { width: 172, height: 172, borderRadius: 86, borderWidth: 10, alignItems: "center", justifyContent: "center" },
+  dialArc: {
+    position: "absolute", width: 172, height: 172, borderRadius: 86,
+    borderWidth: 10, borderColor: "transparent",
+  },
+  dialInner: { alignItems: "center", justifyContent: "center" },
+  score: { fontSize: 40, fontFamily: fonts.displayBold, letterSpacing: -1.5 },
+  scoreLabel: { fontSize: 9, color: colors.textMuted, textTransform: "uppercase", letterSpacing: 1.6, fontFamily: fonts.bodyBold, marginTop: 2 },
 
   advice: { gap: spacing.sm },
-  tipRow: { flexDirection: "row", gap: spacing.sm, alignItems: "flex-start" },
-  tip: { flex: 1, color: colors.textMuted, fontSize: typography.size.base, lineHeight: 20 },
-  modelNote: {
-    marginTop: spacing.base,
-    fontSize: typography.size.xs,
-    color: colors.textSubtle,
-    textTransform: "capitalize",
+  tipRow: { flexDirection: "row", gap: spacing.sm + 2, alignItems: "flex-start" },
+  tipIcon: {
+    width: 26, height: 26, borderRadius: 13, alignItems: "center", justifyContent: "center",
+    backgroundColor: colors.primarySoft, borderWidth: 1, borderColor: colors.primaryBorder, marginTop: -1,
   },
+  tip: { flex: 1, color: colors.textMuted, fontSize: typography.size.sm + 0.5, lineHeight: 21, fontFamily: fonts.body },
+  modelRow: {
+    flexDirection: "row", alignItems: "center", gap: 6, marginTop: spacing.base,
+    paddingTop: spacing.md, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border,
+  },
+  modelNote: { fontSize: typography.size.xs, color: colors.textSubtle, fontFamily: fonts.body, flex: 1 },
 
   inputsCard: { marginBottom: spacing.base },
-  inputTitle: { fontSize: typography.size.md, fontWeight: typography.weight.bold, color: colors.text, marginBottom: spacing.base },
+  inputTitle: { fontSize: typography.size.lg, fontFamily: fonts.heading, color: colors.text, letterSpacing: -0.3 },
+  inputSub: { fontSize: typography.size.sm, color: colors.textMuted, marginTop: 3, marginBottom: spacing.lg, fontFamily: fonts.body },
   label: {
-    fontSize: typography.size.sm,
-    fontWeight: typography.weight.semiBold,
+    fontSize: 10,
+    fontWeight: typography.weight.bold,
     color: colors.textMuted,
     textTransform: "uppercase",
-    letterSpacing: 0.6,
+    letterSpacing: 1.2,
     marginBottom: spacing.sm,
+    fontFamily: fonts.bodyBold,
   },
-  labelSpaced: { marginTop: spacing.base },
-  runBtn: { marginTop: spacing.base },
-  hint: { marginTop: spacing.md, fontSize: typography.size.xs, color: colors.textSubtle, lineHeight: 16 },
-});
+  labelSpaced: { marginTop: spacing.base + 2 },
+  runBtn: { marginTop: spacing.lg },
+  hint: { marginTop: spacing.md, fontSize: typography.size.xs, color: colors.textSubtle, lineHeight: 17, fontFamily: fonts.body },
+}));

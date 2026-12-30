@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Image, StyleSheet, Switch, Text, View } from "react-native";
+import { Image, Switch, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
 import Screen from "../../components/Screen";
@@ -11,7 +11,7 @@ import { useAlert } from "../../context/AlertContext";
 import { useToast } from "../../context/ToastContext";
 import { incidentsApi } from "../../api/endpoints";
 import { getCurrentPosition } from "../../utils/location";
-import { colors, radii, spacing, typography } from "../../theme";
+import { colors, radii, spacing, typography, createThemedStyles } from "../../theme";
 
 export default function ReportScreen({ navigation }) {
   const { activeAlert } = useAlert();
@@ -183,7 +183,7 @@ export default function ReportScreen({ navigation }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   flex: { flex: 1 },
   gap: { height: spacing.sm },
   card: { marginBottom: spacing.base },
@@ -199,4 +199,4 @@ const s = StyleSheet.create({
   anonSub: { fontSize: typography.size.xs, color: colors.textSubtle, marginTop: 2 },
   note: { marginTop: spacing.md, fontSize: typography.size.xs, color: colors.textSubtle, lineHeight: 16 },
   error: { color: colors.danger, fontSize: typography.size.sm, fontWeight: typography.weight.semiBold, marginBottom: spacing.md },
-});
+}));

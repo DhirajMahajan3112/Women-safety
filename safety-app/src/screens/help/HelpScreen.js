@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from "react";
-import { Linking, Pressable, StyleSheet, Text, View } from "react-native";
+import { Linking, Pressable, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Screen from "../../components/Screen";
 import Card from "../../components/Card";
 import AppHeader from "../../components/AppHeader";
 import { SectionHeader } from "../../components/List";
 import { nearbyApi } from "../../api/endpoints";
-import { colors, radii, spacing, typography } from "../../theme";
+import { colors, radii, spacing, typography, createThemedStyles } from "../../theme";
 
 const FALLBACK_NUMBERS = {
   all_in_one: "112",
@@ -113,7 +113,7 @@ export default function HelpScreen({ navigation }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   flex: { flex: 1 },
   numbers: { flexDirection: "row", flexWrap: "wrap", gap: spacing.md },
   numberCard: {
@@ -164,4 +164,4 @@ const s = StyleSheet.create({
 
   note: { flexDirection: "row", gap: spacing.sm, alignItems: "flex-start" },
   noteText: { flex: 1, fontSize: typography.size.sm, color: colors.textMuted, lineHeight: 18 },
-});
+}));

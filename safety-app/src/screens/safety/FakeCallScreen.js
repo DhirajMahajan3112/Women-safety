@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Animated, Pressable, StyleSheet, Text, Vibration, View } from "react-native";
+import { Animated, Pressable, Text, Vibration, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -8,7 +8,7 @@ import Card from "../../components/Card";
 import Button from "../../components/Button";
 import Input from "../../components/Input";
 import AppHeader from "../../components/AppHeader";
-import { colors, radii, spacing, typography } from "../../theme";
+import { colors, radii, spacing, typography, createThemedStyles } from "../../theme";
 
 const TIMER_OPTIONS = [
   { label: "5 sec", value: 5 },
@@ -134,7 +134,7 @@ export default function FakeCallScreen({ navigation }) {
   );
 }
 
-const s = StyleSheet.create({
+const s = createThemedStyles((colors) => ({
   card: { marginBottom: spacing.base },
   label: { fontSize: typography.size.sm, fontWeight: typography.weight.semiBold, color: colors.textMuted, marginBottom: spacing.sm },
   options: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm, marginBottom: spacing.lg },
@@ -159,4 +159,4 @@ const s = StyleSheet.create({
   decline: { backgroundColor: "#EF4444" },
   accept: { backgroundColor: "#22C55E" },
   callBtnText: { color: colors.white, fontSize: typography.size.xs, marginTop: 6, fontWeight: typography.weight.semiBold },
-});
+}));
